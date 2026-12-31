@@ -62,46 +62,38 @@ fn main() {
 }'
 }
 
-write_lib_cargo() {
-    local crate="$1"
+# Write a crate manifest. $2 is the optional `[[bin]]` table, $3 any extra
+# dependency lines; both may be empty.
+write_cargo() {
+    local crate="$1" bin_table="$2" extra_deps="$3"
     ensure_file "crates/$crate/Cargo.toml" "[package]
 name = \"$crate\"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-
+${bin_table}
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
+tracing.workspace = true${extra_deps}
 
 [lints]
 workspace = true"
 }
 
-write_bin_cargo() {
-    local crate="$1"
-    ensure_file "crates/$crate/Cargo.toml" "[package]
-name = \"$crate\"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
+write_lib_cargo() {
+    write_cargo "$1" "" ""
+}
 
+write_bin_cargo() {
+    write_cargo "$1" "
 [[bin]]
 name = \"cc\"
 path = \"src/main.rs\"
-
-[dependencies]
-anyhow.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
+" "
 tracing-subscriber.workspace = true
-clap.workspace = true
-
-[lints]
-workspace = true"
+clap.workspace = true"
 }
 
 for crate in "${CRATES[@]}"; do

@@ -51,10 +51,7 @@ cc-rules-test-design = { path = "../cc-rules-test-design" }
 cc-rules-formatting = { path = "../cc-rules-formatting" }
 cc-rules-iac = { path = "../cc-rules-iac" }
 cc-frontend = { path = "../cc-frontend" }
-cc-frontend-python = { path = "../cc-frontend-python" }
-cc-frontend-typescript = { path = "../cc-frontend-typescript" }
-cc-frontend-go = { path = "../cc-frontend-go" }
-cc-frontend-rust = { path = "../cc-frontend-rust" }
+cc-frontends = { path = "../cc-frontends" }
 cc-score = { path = "../cc-score" }
 cc-fingerprint = { path = "../cc-fingerprint" }
 

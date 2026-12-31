@@ -2,7 +2,7 @@
 //! assignments.
 
 use cc_cpg::{CpgWriteBatch, NodeBuilder, NodeId, NodeKind, Value};
-use cc_frontend::lift_helpers::{intern_string, range_from_ts_range};
+use cc_frontend::lift_helpers::{intern_string, range_from_ts_range, syntax_list_entries};
 use tree_sitter::Node as TsNode;
 
 use crate::lift::context::LiftCtx;
@@ -22,7 +22,7 @@ pub(crate) fn lift_call(
         .map_or(String::new(), |n| node_text(n, ctx.bytes()).to_owned());
     let arg_count = node
         .child_by_field_name("arguments")
-        .map_or(0u64, |n| n.named_child_count() as u64);
+        .map_or(0, |args| syntax_list_entries(args).count() as u64);
     let is_dynamic = is_dynamic_call(&callee_text);
     let builder = NodeBuilder::new(NodeKind::Call)
         .with_prop("callee_ref", intern_string(store, &callee_text))

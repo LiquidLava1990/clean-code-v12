@@ -6,7 +6,7 @@
 
 use cc_cpg::{NodeId, NodeKind, Value};
 use cc_finding::{Category, Confidence, Finding, Remediation, Severity};
-use cc_frontend::query::{node_by_id, nodes_of_kind, string_prop};
+use cc_frontend::query::{bool_prop, node_by_id, nodes_of_kind, string_prop};
 use cc_rules::{Rule, RuleContext};
 
 use crate::helpers::{
@@ -55,12 +55,12 @@ fn build_bare_finding(ctx: &RuleContext<'_>, try_id: NodeId) -> Option<Finding> 
         location,
         headline: "bare exception handler — no specific error type".into(),
         explanation:
-            "Bare handlers swallow every error, including KeyboardInterrupt and SystemExit. \
-         Tier-0 requires a specific exception type or a re-raise with context."
+            "A catch-all handler can absorb unexpected failures. Catch specific exceptions \
+         or propagate the original failure when handling every exception."
                 .into(),
         remediation: Remediation::SuggestedRewrite(
-            "Catch a specific exception (e.g. `except ValueError as exc:`) and either \
-             handle the failure or re-raise with `raise ... from exc`."
+            "Name the exception types this handler can recover from. Use the language's \
+             rethrow syntax when the original exception must continue propagating."
                 .into(),
         ),
         snippet,
@@ -101,6 +101,12 @@ fn handler_list(ctx: &RuleContext<'_>, try_id: NodeId) -> Option<Vec<NodeId>> {
 /// [`crate::error::broad_catch`] which carries Required severity. Only
 /// truly bare handlers (`except:`) live here.
 fn handler_is_bare(ctx: &RuleContext<'_>, handler_id: NodeId) -> bool {
+    if bool_prop(ctx.batch, handler_id, "immediate_rethrow") == Some(true) {
+        return false;
+    }
+    if let Some(catch_all) = bool_prop(ctx.batch, handler_id, "is_catch_all") {
+        return catch_all;
+    }
     let exception_type = string_prop(ctx.batch, handler_id, "exception_type");
     match exception_type {
         Some(t) => is_bare_alias(t),

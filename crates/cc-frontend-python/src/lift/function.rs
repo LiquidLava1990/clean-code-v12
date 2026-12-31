@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use cc_cpg::{CpgWriteBatch, NodeBuilder, NodeId, NodeKind, Value};
-use cc_frontend::lift_helpers::{intern_string, range_from_ts_range};
+use cc_frontend::lift_helpers::{intern_string, range_from_ts_range, syntax_list_entries};
 use cc_frontend::visibility::python_visibility;
 use tree_sitter::Node as TsNode;
 
@@ -175,9 +175,8 @@ fn lift_parameters(
     params: TsNode<'_>,
     function_id: NodeId,
 ) {
-    let mut cursor = params.walk();
     let mut after_star = false;
-    for (idx, child) in params.named_children(&mut cursor).enumerate() {
+    for (idx, child) in syntax_list_entries(params).enumerate() {
         if child.kind() == "list_splat_pattern" || child.kind() == "list_splat" {
             after_star = true;
         }

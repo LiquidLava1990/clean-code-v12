@@ -1,3 +1,6 @@
 target/
 corpus/
 *.pending-snap
+
+# Assembled from the root license texts when packaging the extension.
+/editors/vscode/LICENSE

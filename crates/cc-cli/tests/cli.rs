@@ -24,6 +24,301 @@ fn write_file(dir: &Path, rel: &str, contents: &str) {
     std::fs::write(path, contents).expect("test setup: write file");
 }
 
+fn scan_rule(file: &str, source: &str, rule: &str) -> Vec<cc_finding::Finding> {
+    scan_rule_with_severity(file, source, rule, "required")
+}
+
+fn scan_rule_with_severity(
+    file: &str,
+    source: &str,
+    rule: &str,
+    severity: &str,
+) -> Vec<cc_finding::Finding> {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), file, source);
+    let scan = Command::new(cc_binary())
+        .arg("check")
+        .arg(dir.path())
+        .args(["--rules", rule, "--severity", severity, "--format", "json"])
+        .output()
+        .expect("scan rule fixture");
+    let output = String::from_utf8(scan.stdout).expect("JSON output");
+    let rows: Vec<cc_finding::Finding> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("finding"))
+        .collect();
+    assert_eq!(
+        scan.status.code(),
+        Some(i32::from(!rows.is_empty())),
+        "{output}"
+    );
+    assert!(rows.iter().all(|row| row.rule_id == rule), "{output}");
+    rows
+}
+
+fn finding_source<'a>(source: &'a str, finding: &cc_finding::Finding) -> &'a str {
+    let range = &finding.location;
+    &source[range.start.offset as usize..range.end.offset as usize]
+}
+
+#[test]
+fn sql_wildcard_rule_reports_precise_projections_in_both_dialects() {
+    let source = "/* SELECT * FROM 'comment'; */\nSELECT\n  u.*, count(*) FROM users u;\n\
+                  SELECT 'SELECT *' FROM users;\nSELECT * FROM users;\n";
+    for path in ["queries.postgres.sql", "queries.sqlite.sql"] {
+        let rows = scan_rule_with_severity(path, source, "cc.db.select_star_hot", "nit");
+        let mut found: Vec<_> = rows.iter().map(|row| finding_source(source, row)).collect();
+        found.sort_unstable();
+        assert_eq!(found, ["*", "u.*"], "{path}");
+    }
+}
+
+#[test]
+fn html_alt_rule_reads_attributes_and_skips_comments_and_scripts() {
+    let source = concat!(
+        "<!-- <img src='comment.png'> -->\n",
+        "<script>const sample = \"<img src='script.png'>\";</script>\n",
+        "<img ALT = \"\" src='decorative.png'>\n",
+        "<img title='>' alt='Description' src='valid.png'>\n",
+        "<img data-alt='placeholder' src='missing.png'>\n",
+        "<img>\n"
+    );
+    let rows = scan_rule("site.html", source, "cc.a11y.missing_alt");
+    let mut found: Vec<_> = rows.iter().map(|row| finding_source(source, row)).collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        ["<img data-alt='placeholder' src='missing.png'>", "<img>"]
+    );
+}
+
+#[test]
+fn duplication_counts_independent_source_ranges() {
+    use std::fmt::Write as _;
+
+    let mut body = String::new();
+    for i in 0..16 {
+        writeln!(body, "    value = stage_{i}(value, {i});").expect("write source");
+    }
+    let rule = "cc.shape.duplication";
+    let nested = format!(
+        "fn outer() {{\n    let handler = |mut value: i32| {{\n{body}    }};\n    handler(0);\n}}"
+    );
+    assert!(scan_rule("stages.rs", &nested, rule).is_empty());
+    let independent =
+        format!("fn alpha(mut value: i32) {{\n{body}}}\nfn beta(mut value: i32) {{\n{body}}}");
+    assert_eq!(scan_rule("stages.rs", &independent, rule).len(), 1);
+}
+
+#[test]
+fn rust_naming_reports_individual_bindings_in_patterns() {
+    let source = "struct Pair { left: i32, right: i32 }
+fn check((first_value, r#type): (i32, i32), Pair { left, right: wrongName }: Pair) {
+    let _ = (first_value, r#type, left, wrongName);
+}
+fn callback() { Some((1, 2)).map(|(first, second)| first + second); }
+";
+    let rows = scan_rule("bindings.rs", source, "cc.shape.naming_drift");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(finding_source(source, &rows[0]), "wrongName");
+}
+
+#[test]
+fn identical_default_calls_keep_distinct_parameter_and_function_findings() {
+    let source = "import time
+def first(
+    start=time.time(),
+    end=time.time(),
+):
+    return start, end
+def second(start=time.time()):
+    return start
+";
+    let rows = scan_rule("defaults.py", source, "cc.bug.fn_call_in_default_arg");
+    let mut lines: Vec<_> = rows
+        .iter()
+        .map(|finding| finding.location.start.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [3, 4, 7], "{rows:?}");
+}
+
+#[test]
+fn default_calls_keep_their_spans_inside_eager_expressions() {
+    let source = "import time
+def f(
+    first: float = (time.time()),
+    second = ('text with ) and =', time.time()),
+    third = (item for item in load_items()),
+):
+    return first, second, third
+";
+    let rows = scan_rule("defaults.py", source, "cc.bug.fn_call_in_default_arg");
+    let mut spans: Vec<_> = rows
+        .iter()
+        .map(|row| (row.location.start.line, finding_source(source, row)))
+        .collect();
+    spans.sort_unstable();
+    assert_eq!(
+        spans,
+        [(3, "time.time()"), (4, "time.time()"), (5, "load_items()")]
+    );
+}
+
+#[test]
+fn default_calls_allow_safe_and_deferred_values() {
+    let source = "from fastapi import Depends as dependency
+def f(a=frozenset(), b=dependency(get_user), c=lambda: later(), d=(later() for n in ())):
+    pass
+";
+    assert!(scan_rule("defaults.py", source, "cc.bug.fn_call_in_default_arg").is_empty());
+}
+
+#[test]
+fn default_calls_report_shadowed_and_unrelated_factories() {
+    let source = "def Depends():
+    return []
+def f(a=Depends(), b=custom.field()):
+    pass
+";
+    assert_eq!(
+        scan_rule("defaults.py", source, "cc.bug.fn_call_in_default_arg").len(),
+        2
+    );
+}
+
+#[test]
+fn ownership_scan_ignores_comments_literals_and_reinitialization() {
+    let source = "fn f(mut state: String) {
+    drop(state); // state was moved
+    /* state is also a word in this comment */
+    println!(\"state\");
+    let _ = state;
+    state = String::new();
+    drop(state);
+}
+fn g(mut value: String, owner: Holder) {
+    _ = value;
+    let previous = std::mem::take(&mut value);
+    for item in owner.value.into_iter() { use_item(item); }
+    drop(value);
+    drop(previous);
+}";
+    assert!(scan_rule("ownership.rs", source, "cc.bug.use_after_move").is_empty());
+}
+
+#[test]
+fn ownership_scan_checks_multiline_moves_and_assignment_rhs() {
+    let source = "fn f(mut state: String) {
+    drop(
+        state,
+    ); state = state.to_owned();
+}";
+    let rows = scan_rule("ownership.rs", source, "cc.bug.use_after_move");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].location.start.line, 2);
+    assert_eq!(
+        finding_source(source, &rows[0]),
+        "drop(\n        state,\n    )"
+    );
+}
+
+#[test]
+fn ownership_scan_recognizes_shadowing_in_nested_blocks() {
+    let source = "fn f(state: String, enabled: bool) {
+    drop(state);
+    if enabled { let state = String::new(); println!(\"{}\", state); }
+    if enabled { println!(\"{}\", state); }
+}";
+    let rows = scan_rule("ownership.rs", source, "cc.bug.use_after_move");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].message.explanation.contains("Line 4"));
+}
+
+#[test]
+fn expanded_frontends_enforce_function_shape() {
+    let cases = [
+        (
+            "Demo.cs",
+            "class Widget { int Get(int a, int b, int c, int d, int e, int f) => a; }",
+        ),
+        (
+            "Demo.kt",
+            "fun get(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int): Int = a\n",
+        ),
+        (
+            "index.php",
+            "<?php function get($a, $b, $c, $d, $e, $f) { return $a; }",
+        ),
+        (
+            "Demo.swift",
+            "func get(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int { a }\n",
+        ),
+        (
+            "build.ps1",
+            "function Get-Value {\n  param($a, $b, $c, $d, $e, $f)\n  $a\n}\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let rows = scan_rule(name, source, "cc.shape.param_count");
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert!(rows[0].message.headline.contains("6 positional params"));
+    }
+}
+
+#[test]
+fn check_omits_baselined_findings_from_json_and_exit_code() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().join("repo");
+    write_file(&root, "long.py", &long_fn_source());
+    let baseline = dir.path().join("baseline.json");
+    let created = Command::new(cc_binary())
+        .args(["baseline", "create"])
+        .arg(&root)
+        .arg("--output")
+        .arg(&baseline)
+        .output()
+        .expect("write baseline");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    let result = Command::new(cc_binary())
+        .arg("check")
+        .arg(&root)
+        .args([
+            "--format",
+            "json",
+            "--rules",
+            "cc.shape.fn_length",
+            "--baseline",
+        ])
+        .arg(&baseline)
+        .output()
+        .expect("run check with baseline");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        result.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+}
+
+fn long_fn_source() -> String {
+    use std::fmt::Write;
+    let mut body = String::new();
+    for i in 0..100 {
+        let _ = writeln!(body, "    x_{i} = {i}");
+    }
+    format!("def long_fn():\n{body}    return 0\n")
+}
+
 #[test]
 fn check_clean_python_repo_exits_zero() {
     let dir = TempDir::new().expect("tempdir");

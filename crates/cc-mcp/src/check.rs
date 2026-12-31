@@ -113,16 +113,11 @@ fn target_from_content(content: &str, language: &str) -> Result<ScanTarget, Stri
 }
 
 fn extension_for_language(language: &str) -> Result<&'static str, String> {
-    match language.to_ascii_lowercase().as_str() {
-        "python" | "py" => Ok("py"),
-        "typescript" | "ts" => Ok("ts"),
-        "javascript" | "js" => Ok("js"),
-        "go" => Ok("go"),
-        "rust" | "rs" => Ok("rs"),
-        other => Err(format!(
-            "unsupported language `{other}`. Fix: use python, typescript, javascript, go, or rust.",
-        )),
-    }
+    cc_kernel::sample_extension(language).ok_or_else(|| {
+        format!(
+            "unsupported language `{language}`. Fix: use a supported language or file extension."
+        )
+    })
 }
 
 fn scan_target(root: &Utf8Path) -> Result<Vec<Finding>, String> {

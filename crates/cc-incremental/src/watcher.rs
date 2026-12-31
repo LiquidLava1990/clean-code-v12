@@ -53,15 +53,7 @@ impl WatcherHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         let root_for_handler: Arc<Utf8PathBuf> = Arc::new(root.to_owned());
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
-                    for raw_path in event.paths {
-                        if let Some(evt) = build_event(&raw_path, &root_for_handler) {
-                            let _ = tx.send(evt);
-                        }
-                    }
-                }
-            }
+            forward_event(res, &root_for_handler, &tx);
         })
         .map_err(|e| IncrementalError::watcher("start", classify_notify_err(&e)))?;
 
@@ -73,6 +65,24 @@ impl WatcherHandle {
             _watcher: watcher,
             events: rx,
         })
+    }
+}
+
+/// Forward every modified or created path in `res` to `tx`. Errors and
+/// other event kinds are dropped; a closed receiver ends delivery quietly.
+fn forward_event(
+    res: notify::Result<Event>,
+    root: &Utf8Path,
+    tx: &mpsc::UnboundedSender<WatcherEvent>,
+) {
+    let Ok(event) = res else {
+        return;
+    };
+    if !matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+        return;
+    }
+    for evt in event.paths.iter().filter_map(|raw| build_event(raw, root)) {
+        let _ = tx.send(evt);
     }
 }
 

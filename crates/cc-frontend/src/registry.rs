@@ -112,7 +112,7 @@ impl FrontendCore {
     ) -> Result<NodeId, FrontendError> {
         let frontend = self.frontend_for(file)?;
         let source = read_source(file)?;
-        let tree = frontend.parse(&source)?;
+        let tree = frontend.parse_with_path(&source, file)?;
         let root = frontend.lift(&tree, &source, store, file_id)?;
         // Post-passes: REFERENCES (name resolver) then CG_CALLS (call
         // resolver). Both run against the same batch the lift just

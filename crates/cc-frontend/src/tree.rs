@@ -6,6 +6,8 @@
 
 use tree_sitter::{Node as TsNode, Tree as RawTree, TreeCursor};
 
+use crate::ParseError;
+
 /// Stable identifier for the language a tree was parsed with.
 ///
 /// Matches `LanguageFrontend::language_name()` of the producing frontend so
@@ -17,6 +19,7 @@ pub type LanguageId = &'static str;
 pub struct TreeSitterTree {
     inner: RawTree,
     language: LanguageId,
+    additional_error: Option<ParseError>,
 }
 
 impl TreeSitterTree {
@@ -27,7 +30,11 @@ impl TreeSitterTree {
     /// or walk via [`Self::walk`].
     #[must_use]
     pub fn new(inner: RawTree, language: LanguageId) -> Self {
-        Self { inner, language }
+        Self {
+            inner,
+            language,
+            additional_error: None,
+        }
     }
 
     /// Root node of the parsed tree.
@@ -55,5 +62,29 @@ impl TreeSitterTree {
     #[must_use]
     pub const fn raw(&self) -> &RawTree {
         &self.inner
+    }
+
+    /// `true` when tree-sitter encountered any `ERROR` or `MISSING` node
+    /// during parse — the source did not produce a clean syntax tree.
+    ///
+    /// Used by `cc fix` to verify autofix edits round-trip through the
+    /// parser without corrupting the source. `tree.root_node().has_error()`
+    /// is the canonical tree-sitter recovery signal: it returns `true`
+    /// whenever any descendant carries the `ERROR` or `MISSING` flag,
+    /// even when the parser completes.
+    #[must_use]
+    pub fn has_parse_errors(&self) -> bool {
+        self.inner.root_node().has_error() || self.additional_error.is_some()
+    }
+
+    /// Attach the first syntax failure reported by path-aware validation.
+    pub fn set_additional_error(&mut self, error: ParseError) {
+        self.additional_error = Some(error);
+    }
+
+    /// Read the syntax failure reported outside the primary grammar.
+    #[must_use]
+    pub fn additional_error(&self) -> Option<&ParseError> {
+        self.additional_error.as_ref()
     }
 }

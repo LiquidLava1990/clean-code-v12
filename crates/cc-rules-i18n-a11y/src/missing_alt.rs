@@ -7,20 +7,17 @@
 //! same tag and inspect the substring; if it does NOT contain `alt=`,
 //! emit a finding. Skips test files.
 //!
-//! The probe deliberately works on source bytes — Phase-5 frontends do
-//! not yet lift JSX attribute structure into typed CPG nodes, so a
-//! source-level scan keeps the probe useful without blocking on the
-//! Phase-6 JSX lift.
+//! HTML uses parsed element and attribute nodes.
 
 use camino::Utf8PathBuf;
 use cc_cpg::{NodeId, NodeKind};
-use cc_finding::{Category, Confidence, Finding, Remediation, Severity};
-use cc_frontend::query::nodes_of_kind;
+use cc_finding::{Category, Confidence, Finding, Location, Remediation, Severity};
+use cc_frontend::query::{bool_prop, nodes_of_kind};
 use cc_rules::{Rule, RuleContext};
 
 use crate::helpers::{
-    build_finding, is_jsx_like_language, is_test_file_path, location_at_offset,
-    I18nA11yFindingBlueprint,
+    build_finding, enclosing_file_path, is_jsx_like_language, is_test_file_path,
+    location_at_offset, location_from_node, I18nA11yFindingBlueprint,
 };
 
 /// Family-15 probe R-A11Y-MISSING-ALT.
@@ -45,15 +42,35 @@ impl Rule for MissingAltRule {
         Confidence::new(0.85)
     }
     fn description(&self) -> &'static str {
-        "JSX <img>/<image> tag missing an `alt` attribute"
+        "Image tag missing an `alt` attribute"
     }
     fn run(&self, ctx: &RuleContext<'_>) -> Vec<Finding> {
         let mut out = Vec::new();
+        for node in nodes_of_kind(ctx.batch, NodeKind::Literal) {
+            if let Some(finding) = scan_html(ctx, node.id) {
+                out.push(finding);
+            }
+        }
         for file_node in nodes_of_kind(ctx.batch, NodeKind::File) {
             scan_file(ctx, file_node.id, &mut out);
         }
         out
     }
+}
+
+fn scan_html(ctx: &RuleContext<'_>, id: NodeId) -> Option<Finding> {
+    if bool_prop(ctx.batch, id, "html_img_has_alt") != Some(false) {
+        return None;
+    }
+    let path = enclosing_file_path(ctx.batch, id)?;
+    if is_test_file_path(&path) {
+        return None;
+    }
+    let location = location_from_node(ctx.batch, id, path);
+    let bytes = ctx.source.get(location.file.as_path());
+    let span = location.start.offset as usize..location.end.offset as usize;
+    let text = std::str::from_utf8(bytes.get(span)?).ok()?;
+    Some(emit(location, text))
 }
 
 fn scan_file(ctx: &RuleContext<'_>, file_id: NodeId, out: &mut Vec<Finding>) {
@@ -118,10 +135,12 @@ fn check_tag_at(bytes: &[u8], lower: &[u8], offset: usize, path: &Utf8PathBuf) -
     }
     let span = close.saturating_sub(offset).saturating_add(1);
     let location = location_at_offset(path.clone(), bytes, offset, span);
-    let preview = std::str::from_utf8(&bytes[offset..close.min(bytes.len())])
-        .unwrap_or("<img …>")
-        .to_owned();
-    Some(build_finding(I18nA11yFindingBlueprint {
+    let preview = std::str::from_utf8(&bytes[offset..close.min(bytes.len())]).unwrap_or("<img …>");
+    Some(emit(location, preview))
+}
+
+fn emit(location: Location, preview: &str) -> Finding {
+    build_finding(I18nA11yFindingBlueprint {
         rule_id: "cc.a11y.missing_alt",
         category: Category::A11y,
         severity: Severity::Required,
@@ -140,9 +159,9 @@ fn check_tag_at(bytes: &[u8], lower: &[u8], offset: usize, path: &Utf8PathBuf) -
              image's purpose."
                 .into(),
         ),
-        snippet: preview,
+        snippet: preview.to_owned(),
         weight: 2,
-    }))
+    })
 }
 
 /// Find the byte offset of the matching `>` for the tag opening at

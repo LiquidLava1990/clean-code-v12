@@ -3,7 +3,7 @@
 //! Each test builds an isolated [`tempfile::TempDir`] repo so the
 //! `.gitignore` semantics in `ignore::WalkBuilder` apply faithfully.
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use cc_config::Config;
 use std::fs;
 use std::path::Path;
@@ -39,6 +39,54 @@ fn long_python_function() -> String {
 fn default_config(root: &Path) -> Config {
     let utf8 = Utf8PathBuf::from_path_buf(root.to_path_buf()).expect("utf8");
     Config::default_for_repo(&utf8)
+}
+
+#[test]
+fn comments_leave_parameter_and_argument_slots_unchanged() {
+    use cc_cpg::{CpgWriteBatch, NodeKind, Value};
+    use cc_frontend::FileId;
+
+    let cases = [
+        ("sample.py", "def check(a, # param\n          b, c, d, e):\n    return report(a, # arg\n                  b, c, d, e)\n"),
+        ("sample.js", "function check(a, /* param */ b, c, d, e) { return report(a, /* arg */ b, c, d, e); }"),
+        ("sample.ts", "function check(a: number, /* param */ b: number, c: number, d: number, e: number) { return report(a, /* arg */ b, c, d, e); }"),
+        ("sample.go", "package sample\nfunc check(a, /* param */ b, c, d, e int) int { return report(a, /* arg */ b, c, d, e) }"),
+        ("sample.rs", "fn check(#[allow(unused_variables)] a: i32, /* param */ b: i32, c: i32, d: i32, e: i32) -> i32 { report(a, /* arg */ b, c, d, e) }"),
+        ("sample.cpp", "int check(int a, /* param */ int b, int c, int d, int e) { return report(a, /* arg */ b, c, d, e); }"),
+    ];
+    for (file, source) in cases {
+        let path = Utf8Path::new(file);
+        let frontend = crate::frontend_for_path(path).expect("frontend");
+        let tree = frontend
+            .parse_with_extension(source, path.extension())
+            .expect("parse");
+        assert!(!tree.has_parse_errors(), "{file}");
+        let mut batch = CpgWriteBatch::new();
+        frontend
+            .lift(&tree, source, &mut batch, FileId::new(1))
+            .expect("lift");
+        let positions: Vec<_> = batch
+            .nodes()
+            .iter()
+            .filter(|node| node.kind == NodeKind::Parameter)
+            .map(|node| node.prop("position"))
+            .collect();
+        let expected: Vec<_> = (0..5).map(Value::Uint).collect();
+        assert_eq!(
+            positions,
+            expected.iter().map(Some).collect::<Vec<_>>(),
+            "{file}"
+        );
+        let call = batch.nodes().iter().find(|node| {
+            node.kind == NodeKind::Call
+                && node.prop("callee_ref").and_then(Value::as_str) == Some("report")
+        });
+        assert_eq!(
+            call.and_then(|node| node.prop("arg_count")),
+            Some(&Value::Uint(5)),
+            "{file}"
+        );
+    }
 }
 
 #[test]
@@ -95,6 +143,41 @@ fn unsupported_extension_is_skipped() {
         report.files_skipped
     );
     assert!(report.findings.is_empty());
+}
+
+#[test]
+fn extensionless_shell_script_is_scanned_by_its_shebang() {
+    let (_dir, root) = make_repo(&[
+        ("bin/deploy", "#!/usr/bin/env bash\necho ready\n"),
+        ("bin/notes", "plain text without an interpreter line\n"),
+    ]);
+    let cfg = default_config(root.as_std_path());
+    let mut kernel = Kernel::new(cfg).expect("kernel new");
+    kernel.with_default_packs().expect("default packs");
+
+    let report = kernel.run(&root).expect("run");
+    assert_eq!(report.files_scanned, 1, "only the shebang script is source");
+}
+
+#[test]
+fn github_workflows_are_scanned_but_other_hidden_trees_are_not() {
+    let (_dir, root) = make_repo(&[
+        (".github/workflows/ci.yml", "on: push\njobs: {}\n"),
+        (".cache/generated.py", &long_python_function()),
+    ]);
+    let cfg = default_config(root.as_std_path());
+    let mut kernel = Kernel::new(cfg).expect("kernel new");
+    kernel.with_default_packs().expect("default packs");
+
+    let report = kernel.run(&root).expect("run");
+    assert_eq!(report.files_scanned, 1, "the workflow file is scanned");
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| !finding.location.file.as_str().contains(".cache")),
+        "hidden trees stay out of the scan"
+    );
 }
 
 #[test]

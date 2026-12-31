@@ -18,6 +18,7 @@ cc-rules = { path = "../cc-rules" }
 cc-config = { path = "../cc-config" }
 cc-frontend = { path = "../cc-frontend" }
 cc-frontend-python = { path = "../cc-frontend-python" }
+cc-frontend-rust = { path = "../cc-frontend-rust" }
 tree-sitter.workspace = true
 
 [lints]

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use cc_cpg::{CpgWriteBatch, NodeBuilder, NodeId, NodeKind, Value};
-use cc_frontend::lift_helpers::{intern_string, range_from_ts_range};
+use cc_frontend::lift_helpers::{intern_string, range_from_ts_range, syntax_list_entries};
 use cc_frontend::visibility::{rust_visibility, Visibility};
 use tree_sitter::Node as TsNode;
 
@@ -15,7 +15,7 @@ use crate::lift::types::{
 };
 use crate::lift::{declares_edge, lift_children_into, parent_edge};
 
-/// Lift a `function_item` (or `function_signature_item` from a trait body).
+/// Lift a function item, trait signature, or closure.
 ///
 /// Decides between [`NodeKind::Function`] and [`NodeKind::Method`] using the
 /// surrounding [`LiftCtx::inside_impl`] flag.
@@ -26,14 +26,14 @@ pub(crate) fn lift_function(
     parent: NodeId,
 ) -> NodeId {
     let attrs = FunctionAttrs::from_node(node, ctx);
-    let kind = if ctx.inside_impl() {
+    let kind = if ctx.inside_impl() && !attrs.is_closure {
         NodeKind::Method
     } else {
         NodeKind::Function
     };
     let lang_ext = build_lang_ext(&attrs, ctx);
     let id = build_function_node(store, node, kind, &attrs, lang_ext);
-    if !ctx.inside_impl() {
+    if !ctx.inside_impl() && !attrs.is_closure {
         declares_edge(store, parent, id);
     }
     if let Some(p) = node.child_by_field_name("parameters") {
@@ -55,6 +55,7 @@ struct FunctionAttrs {
     is_async: bool,
     is_unsafe: bool,
     is_const: bool,
+    is_closure: bool,
     lifetimes: Vec<String>,
     where_clauses: Vec<String>,
     visibility: Visibility,
@@ -63,14 +64,20 @@ struct FunctionAttrs {
 impl FunctionAttrs {
     fn from_node(node: TsNode<'_>, ctx: &LiftCtx<'_>) -> Self {
         let visibility = rust_visibility(visibility_modifier_text(node, ctx.bytes()));
+        let is_closure = node.kind() == "closure_expression";
         Self {
             name: node
                 .child_by_field_name("name")
-                .map_or(String::new(), |n| node_text(n, ctx.bytes()).to_owned()),
+                .map_or_else(
+                    || if is_closure { "<closure>" } else { "" },
+                    |n| node_text(n, ctx.bytes()),
+                )
+                .to_owned(),
             signature: function_signature(node, ctx.bytes()),
             is_async: is_async_function(node, ctx.bytes()),
             is_unsafe: is_unsafe_function(node, ctx.bytes()),
             is_const: is_const_function(node, ctx.bytes()),
+            is_closure,
             lifetimes: declared_lifetimes(node, ctx.bytes()),
             where_clauses: where_clauses(node, ctx.bytes()),
             visibility,
@@ -101,6 +108,11 @@ fn build_function_node(
         )
         .with_prop("is_async", Value::Bool(attrs.is_async))
         .with_prop("lang_ext", Value::Map(lang_ext));
+    let builder = if attrs.is_closure {
+        builder.with_prop("is_closure", Value::Bool(true))
+    } else {
+        builder
+    };
     let builder = attrs.visibility.stamp(builder);
     store.push_node(builder)
 }
@@ -121,7 +133,7 @@ fn build_lang_ext(attrs: &FunctionAttrs, ctx: &LiftCtx<'_>) -> BTreeMap<String, 
         "where_clauses".to_owned(),
         Value::String(attrs.where_clauses.join(";")),
     );
-    if ctx.inside_impl() && !ctx.receiver_type.is_empty() {
+    if !attrs.is_closure && ctx.inside_impl() && !ctx.receiver_type.is_empty() {
         map.insert(
             "receiver_type".to_owned(),
             Value::String(ctx.receiver_type.clone()),
@@ -197,8 +209,8 @@ fn lift_parameters(
     params: TsNode<'_>,
     function_id: NodeId,
 ) {
-    let mut cursor = params.walk();
-    for (idx, child) in params.named_children(&mut cursor).enumerate() {
+    let parameters = syntax_list_entries(params).filter(|child| child.kind() != "attribute_item");
+    for (idx, child) in parameters.enumerate() {
         let id = build_parameter(ctx, store, child, idx);
         parent_edge(store, id, function_id);
     }
@@ -223,7 +235,53 @@ fn build_parameter(
         .with_prop("is_self", Value::Bool(is_self))
         .with_prop("position", Value::Uint(position as u64))
         .with_prop("range", Value::Range(range_from_ts_range(node.range())));
+    let pattern = node.child_by_field_name("pattern").unwrap_or(node);
+    let builder = match pattern.kind() {
+        "identifier" | "self" | "self_parameter" | "variadic_parameter" => builder,
+        _ => builder.with_prop(
+            "pattern_bindings",
+            Value::Map(pattern_bindings(pattern, ctx.bytes())),
+        ),
+    };
     store.push_node(builder)
+}
+
+/// Preserve one positional parameter while giving each pattern binding its own name and span.
+fn pattern_bindings(pattern: TsNode<'_>, source: &[u8]) -> BTreeMap<String, Value> {
+    let mut bindings = BTreeMap::new();
+    let mut pending = vec![pattern];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_field_identifier" => {
+                let name = node_text(node, source).to_owned();
+                bindings
+                    .entry(name)
+                    .or_insert_with(|| Value::Range(range_from_ts_range(node.range())));
+            }
+            "field_pattern" => pending.extend(
+                node.child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name")),
+            ),
+            "tuple_pattern"
+            | "tuple_struct_pattern"
+            | "slice_pattern"
+            | "struct_pattern"
+            | "or_pattern"
+            | "captured_pattern"
+            | "mut_pattern"
+            | "ref_pattern"
+            | "reference_pattern" => {
+                let type_node = node.child_by_field_name("type");
+                pending.extend(
+                    syntax_list_entries(node)
+                        .rev()
+                        .filter(|child| Some(*child) != type_node),
+                );
+            }
+            _ => (),
+        }
+    }
+    bindings
 }
 
 /// Extract `(name, type_text)` from a parameter child.

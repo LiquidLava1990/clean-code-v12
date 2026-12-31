@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use cc_cpg::{CpgWriteBatch, NodeBuilder, NodeId, NodeKind, Value};
-use cc_frontend::lift_helpers::{intern_string, range_from_ts_range};
+use cc_frontend::lift_helpers::{intern_string, range_from_ts_range, syntax_list_entries};
 use cc_frontend::visibility::typescript_visibility;
 use tree_sitter::Node as TsNode;
 
@@ -259,6 +259,9 @@ fn lift_function_body(
 ) {
     if let Some(params) = node.child_by_field_name("parameters") {
         lift_parameters(ctx, store, params, function_id);
+    } else if let Some(param) = node.child_by_field_name("parameter") {
+        let id = build_parameter(ctx, store, param, 0);
+        parent_edge(store, id, function_id);
     }
     if let Some(body) = node.child_by_field_name("body") {
         if let Some(body_id) = lift_node(ctx, store, body, function_id) {
@@ -465,8 +468,7 @@ impl ClassInfo {
             .map_or(String::new(), |n| node_text(n, bytes).to_owned());
         let decorators = collect_class_decorators(node, bytes);
         let generics = generic_type_param_names(node, bytes);
-        let extends = extract_clause(node, bytes, "extends_clause");
-        let implements = extract_clause(node, bytes, "implements_clause");
+        let (extends, implements) = class_clauses(node, bytes);
         let is_exported = is_node_exported(node);
         Self {
             name,
@@ -514,8 +516,7 @@ fn lift_parameters(
     params: TsNode<'_>,
     function_id: NodeId,
 ) {
-    let mut cursor = params.walk();
-    for (idx, child) in params.named_children(&mut cursor).enumerate() {
+    for (idx, child) in syntax_list_entries(params).enumerate() {
         let id = build_parameter(ctx, store, child, idx);
         parent_edge(store, id, function_id);
     }
@@ -545,17 +546,20 @@ fn build_parameter(
 
 /// Extract `(name, default_text, type_text)` from a parameter child.
 fn parameter_name_default_type(node: TsNode<'_>, bytes: &[u8]) -> (String, String, String) {
-    let name_node = node.child_by_field_name("pattern").or_else(|| {
-        if node.kind() == "identifier" {
-            Some(node)
-        } else {
-            None
-        }
-    });
+    let (name_node, default_node) = match node.kind() {
+        "identifier" | "object_pattern" | "array_pattern" => (Some(node), None),
+        "assignment_pattern" => (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ),
+        "rest_pattern" => (node.named_child(0), None),
+        _ => (
+            node.child_by_field_name("pattern"),
+            node.child_by_field_name("value"),
+        ),
+    };
     let name = name_node.map_or(String::new(), |n| node_text(n, bytes).to_owned());
-    let default = node
-        .child_by_field_name("value")
-        .map_or(String::new(), |n| node_text(n, bytes).to_owned());
+    let default = default_node.map_or(String::new(), |n| node_text(n, bytes).to_owned());
     let type_text = node
         .child_by_field_name("type")
         .map_or(String::new(), |n| node_text(n, bytes).to_owned());
@@ -599,16 +603,30 @@ fn push_decorators_from(out: &mut Vec<String>, node: TsNode<'_>, bytes: &[u8]) {
     }
 }
 
-/// Extract the text of a class clause (`extends_clause` / `implements_clause`).
-fn extract_clause(node: TsNode<'_>, bytes: &[u8], kind: &str) -> String {
-    let mut cursor = node.walk();
-    for c in node.named_children(&mut cursor) {
-        if c.kind() == kind || c.kind() == kind.trim_end_matches("_clause") {
-            return node_text(c, bytes).to_owned();
+/// Preserve the source text of each inheritance clause, including its keyword.
+fn class_clauses(node: TsNode<'_>, bytes: &[u8]) -> (String, String) {
+    let Some(heritage) = syntax_list_entries(node)
+        .find(|child| matches!(child.kind(), "class_heritage" | "extends_type_clause"))
+    else {
+        return (String::new(), String::new());
+    };
+    // TypeScript interfaces expose an extends_type_clause directly. JavaScript
+    // classes put the extends keyword and base expression inside class_heritage.
+    if heritage.kind() == "extends_type_clause"
+        || heritage
+            .child(0)
+            .is_some_and(|child| child.kind() == "extends")
+    {
+        return (node_text(heritage, bytes).to_owned(), String::new());
+    }
+    let mut extends = "";
+    let mut implements = "";
+    for clause in syntax_list_entries(heritage) {
+        match clause.kind() {
+            "extends_clause" => extends = node_text(clause, bytes),
+            "implements_clause" => implements = node_text(clause, bytes),
+            _ => {}
         }
     }
-    if let Some(heritage) = node.child_by_field_name("heritage") {
-        return node_text(heritage, bytes).to_owned();
-    }
-    String::new()
+    (extends.to_owned(), implements.to_owned())
 }

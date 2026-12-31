@@ -31,7 +31,9 @@ use std::collections::HashMap;
 use cc_cpg::{CpgWriteBatch, EdgeKind, NodeId, NodeKind};
 
 use crate::errors::ResolveError;
-use crate::query::{ast_parent, node_kind, nodes_of_kind, string_prop};
+use crate::query::{node_kind, nodes_of_kind, string_prop, AstIndex};
+
+type NameTable<'batch> = HashMap<&'batch str, Vec<NodeId>>;
 
 /// Strip a language-specific module / receiver prefix off a callee text and
 /// return the bare name to look up.
@@ -80,8 +82,9 @@ pub fn strip_colon_prefix(callee: &str) -> &str {
 /// same batch. Treated as `unreachable!()` rather than a soft error so
 /// a true regression (e.g. id allocation bug) surfaces loudly.
 pub fn resolve(batch: &mut CpgWriteBatch, strip: StripPrefixFn) -> Result<(), ResolveError> {
-    let file_table = build_file_name_table(batch);
-    let pending = collect_call_resolutions(batch, &file_table, strip);
+    let ast = AstIndex::new(batch);
+    let file_table = build_file_name_table(batch, &ast);
+    let pending = collect_call_resolutions(batch, &ast, &file_table, strip);
     for (call, target) in pending {
         batch
             .push_edge(EdgeKind::CG_CALLS, call, target)
@@ -100,15 +103,18 @@ pub fn resolve(batch: &mut CpgWriteBatch, strip: StripPrefixFn) -> Result<(), Re
 /// every method named `helper` in the batch. Phase-1 over-approximation
 /// is acceptable per the task contract; cross-file resolution lives in
 /// the persistent store.
-fn build_file_name_table(batch: &CpgWriteBatch) -> HashMap<String, Vec<NodeId>> {
-    let mut table: HashMap<String, Vec<NodeId>> = HashMap::new();
+fn build_file_name_table<'batch>(
+    batch: &'batch CpgWriteBatch,
+    ast: &AstIndex,
+) -> NameTable<'batch> {
+    let mut table = NameTable::new();
     for kind in [NodeKind::Function, NodeKind::Method, NodeKind::Class] {
         for node in nodes_of_kind(batch, kind) {
-            if !is_module_or_class_scoped(batch, node.id) {
+            if !is_module_or_class_scoped(batch, ast, node.id) {
                 continue;
             }
             if let Some(name) = string_prop(batch, node.id, "name") {
-                table.entry(name.to_owned()).or_default().push(node.id);
+                table.entry(name).or_default().push(node.id);
             }
         }
     }
@@ -118,9 +124,9 @@ fn build_file_name_table(batch: &CpgWriteBatch) -> HashMap<String, Vec<NodeId>> 
 /// True iff `id`'s AST parent is a `File`, `Module`, or `Class` — the
 /// scopes whose declarations are reachable from any call site in the
 /// same file without local-scope shadowing.
-fn is_module_or_class_scoped(batch: &CpgWriteBatch, id: NodeId) -> bool {
+fn is_module_or_class_scoped(batch: &CpgWriteBatch, ast: &AstIndex, id: NodeId) -> bool {
     matches!(
-        ast_parent(batch, id).and_then(|p| node_kind(batch, p)),
+        ast.parent(id).and_then(|p| node_kind(batch, p)),
         Some(NodeKind::File | NodeKind::Module | NodeKind::Class)
     )
 }
@@ -130,10 +136,12 @@ fn is_module_or_class_scoped(batch: &CpgWriteBatch, id: NodeId) -> bool {
 /// the resolution logic.
 fn collect_call_resolutions(
     batch: &CpgWriteBatch,
-    file_table: &HashMap<String, Vec<NodeId>>,
+    ast: &AstIndex,
+    file_table: &NameTable<'_>,
     strip: StripPrefixFn,
 ) -> Vec<(NodeId, NodeId)> {
     let mut out = Vec::new();
+    let mut scopes = HashMap::new();
     for call in nodes_of_kind(batch, NodeKind::Call) {
         let Some(callee_text) = string_prop(batch, call.id, "callee_ref") else {
             continue;
@@ -145,82 +153,67 @@ fn collect_call_resolutions(
         if bare.is_empty() {
             continue;
         }
-        for target in resolve_bare_name(batch, call.id, bare, file_table) {
-            out.push((call.id, target));
+        let targets = lookup_in_enclosing_scope(batch, ast, &mut scopes, call.id, bare)
+            .or_else(|| file_table.get(bare));
+        if let Some(targets) = targets {
+            out.extend(targets.iter().map(|&target| (call.id, target)));
         }
     }
     out
 }
 
-/// Resolve a bare callee name first against the enclosing function's local
-/// scope, then against the file-level name table.
-///
-/// Local-scope shadowing wins: if `bar` is both a local closure inside `foo`
-/// and a file-level function, the call inside `foo` resolves to the local.
-fn resolve_bare_name(
-    batch: &CpgWriteBatch,
-    call_id: NodeId,
-    bare: &str,
-    file_table: &HashMap<String, Vec<NodeId>>,
-) -> Vec<NodeId> {
-    if let Some(locals) = lookup_in_enclosing_scope(batch, call_id, bare) {
-        if !locals.is_empty() {
-            return locals;
-        }
-    }
-    file_table.get(bare).cloned().unwrap_or_default()
-}
-
 /// Walk up the `AST_PARENT` chain from `call_id`. At each enclosing
-/// `Function` / `Method`, scan its descendants for a function or method
-/// declaration whose `name` matches `bare`.
-fn lookup_in_enclosing_scope(
-    batch: &CpgWriteBatch,
+/// `Function` / `Method`, reuse its indexed local declarations.
+fn lookup_in_enclosing_scope<'batch, 'scopes>(
+    batch: &'batch CpgWriteBatch,
+    ast: &AstIndex,
+    scopes: &'scopes mut HashMap<NodeId, NameTable<'batch>>,
     call_id: NodeId,
     bare: &str,
-) -> Option<Vec<NodeId>> {
+) -> Option<&'scopes Vec<NodeId>> {
     let mut cursor = call_id;
-    while let Some(parent) = ast_parent(batch, cursor) {
-        if matches!(
+    while let Some(parent) = ast.parent(cursor) {
+        cursor = parent;
+        if !matches!(
             node_kind(batch, parent),
             Some(NodeKind::Function | NodeKind::Method)
         ) {
-            let hits = scan_descendants_for(batch, parent, bare);
-            if !hits.is_empty() {
-                return Some(hits);
-            }
+            continue;
         }
-        cursor = parent;
+        let names = scopes
+            .entry(parent)
+            .or_insert_with(|| build_scope_names(batch, ast, parent));
+        if names.contains_key(bare) {
+            return scopes.get(&parent)?.get(bare);
+        }
     }
     None
 }
 
-/// Collect every descendant of `scope` (Function / Method) whose kind is
-/// `Function` / `Method` and whose `name` matches `bare`. Uses a BFS over
-/// `AST_PARENT` incoming edges so closures-inside-closures resolve correctly.
-fn scan_descendants_for(batch: &CpgWriteBatch, scope: NodeId, bare: &str) -> Vec<NodeId> {
-    let mut out = Vec::new();
+/// Index nested functions and methods in the original AST traversal order.
+fn build_scope_names<'batch>(
+    batch: &'batch CpgWriteBatch,
+    ast: &AstIndex,
+    scope: NodeId,
+) -> NameTable<'batch> {
+    let mut names = NameTable::new();
     let mut frontier = vec![scope];
     while let Some(parent) = frontier.pop() {
-        for edge in batch.edges() {
-            if edge.kind != EdgeKind::AST_PARENT || edge.to != parent {
-                continue;
-            }
-            let child = edge.from;
+        for &child in ast.children(parent) {
             if child == scope {
                 continue;
             }
-            if matches!(
-                node_kind(batch, child),
-                Some(NodeKind::Function | NodeKind::Method)
-            ) && string_prop(batch, child, "name") == Some(bare)
-            {
-                out.push(child);
+            let name = match node_kind(batch, child) {
+                Some(NodeKind::Function | NodeKind::Method) => string_prop(batch, child, "name"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                names.entry(name).or_default().push(child);
             }
             frontier.push(child);
         }
     }
-    out
+    names
 }
 
 #[cfg(test)]

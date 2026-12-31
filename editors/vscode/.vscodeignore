@@ -1,6 +1,7 @@
 .vscode/**
 .vscode-test/**
 src/**
+prepare-license.cjs
 **/*.ts
 !out/**/*.js
 **/*.map
@@ -9,7 +10,6 @@ src/**
 **/.eslintrc*
 **/.prettierrc*
 **/*.tsbuildinfo
-node_modules/**
 **/.gitignore
 **/.git/**
 **/.github/**

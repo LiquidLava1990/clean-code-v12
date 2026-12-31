@@ -35,18 +35,54 @@
   "activationEvents": [
     "onLanguage:python",
     "onLanguage:typescript",
+    "onLanguage:typescriptreact",
     "onLanguage:javascript",
+    "onLanguage:javascriptreact",
     "onLanguage:rust",
-    "onLanguage:go"
+    "onLanguage:cpp",
+    "onLanguage:c",
+    "onLanguage:shellscript",
+    "onLanguage:go",
+    "onLanguage:cmake",
+    "onLanguage:csharp",
+    "onLanguage:css",
+    "onLanguage:hcl",
+    "onLanguage:html",
+    "onLanguage:kotlin",
+    "onLanguage:makefile",
+    "onLanguage:php",
+    "onLanguage:powershell",
+    "onLanguage:sql",
+    "onLanguage:swift",
+    "onLanguage:terraform",
+    "onLanguage:yaml"
   ],
   "main": "./out/extension.js",
   "contributes": {
     "languages": [
       { "id": "python" },
       { "id": "typescript" },
+      { "id": "typescriptreact" },
       { "id": "javascript" },
+      { "id": "javascriptreact" },
       { "id": "rust" },
-      { "id": "go" }
+      { "id": "cpp" },
+      { "id": "c" },
+      { "id": "shellscript" },
+      { "id": "go" },
+      { "id": "cmake" },
+      { "id": "csharp" },
+      { "id": "css" },
+      { "id": "hcl" },
+      { "id": "html" },
+      { "id": "kotlin" },
+      { "id": "makefile" },
+      { "id": "php" },
+      { "id": "powershell" },
+      { "id": "sql" },
+      { "id": "swift" },
+      { "id": "terraform" },
+      { "id": "yaml" }
     ],
     "configuration": {
       "type": "object",
@@ -85,7 +121,7 @@
     ]
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
+    "vscode:prepublish": "npm run compile && node prepare-license.cjs",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "package": "vsce package"

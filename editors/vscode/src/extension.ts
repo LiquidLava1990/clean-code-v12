@@ -28,9 +28,27 @@ let client: LanguageClient | undefined;
 const SUPPORTED_LANGUAGES: ReadonlyArray<string> = [
     'python',
     'typescript',
+    'typescriptreact',
     'javascript',
+    'javascriptreact',
     'rust',
+    'cpp',
+    'c',
+    'shellscript',
     'go',
+    'cmake',
+    'csharp',
+    'css',
+    'hcl',
+    'html',
+    'kotlin',
+    'makefile',
+    'php',
+    'powershell',
+    'sql',
+    'swift',
+    'terraform',
+    'yaml',
 ];
 
 /**

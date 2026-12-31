@@ -2,14 +2,14 @@
 
 Squiggles, hovers, and quick-fixes powered by the
 [Clean Code V12](https://github.com/LiquidLava1990/clean-code-v12) linter. The
-extension is a thin wrapper over the `cc-lsp` daemon: every diagnostic
-you see in the editor is the same finding `ccv12 check` would emit on the
-command line.
+extension runs `cc-lsp` against the current buffer using the shared CLI
+parsers and file-local rules.
 
 ## Features
 
 - Inline diagnostics (`blocker` / `required` / `nit`) for Python,
-  TypeScript, JavaScript, Rust, and Go.
+  TypeScript, JavaScript, Rust, C, C++, Go, shell, C#, PowerShell,
+  PHP, HTML, CSS, HCL, Kotlin, Swift, SQL, YAML, Make, and CMake.
 - Hover docs on every finding, sourced from the rule's stable id.
 - Code actions for autofixable rules (where the rule provides a patch).
 - Workspace-aware: respects `.cc/config.toml` and `.cc/baseline.json`

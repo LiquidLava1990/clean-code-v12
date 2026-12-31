@@ -31,7 +31,10 @@ pub const DIAGNOSTIC_SOURCE: &str = "ccv12";
 /// Phase 1 (re-attached when code-action support lands in Phase 5).
 #[must_use]
 pub fn finding_to_diagnostic(finding: &Finding) -> Diagnostic {
-    let range = location_to_range(&finding.location);
+    diagnostic_with_range(finding, location_to_range(&finding.location))
+}
+
+fn diagnostic_with_range(finding: &Finding, range: Range) -> Diagnostic {
     let severity = Some(severity_to_diagnostic_severity(finding.severity));
     let code = Some(NumberOrString::String(finding.rule_id.to_string()));
     let message = format_message(finding);
@@ -46,6 +49,57 @@ pub fn finding_to_diagnostic(finding: &Finding) -> Diagnostic {
         related_information: None,
         tags: None,
         data: None,
+    }
+}
+
+/// Convert document byte offsets to the UTF-16 coordinates used by the editor.
+pub(crate) struct DocumentPositions<'a> {
+    text: &'a str,
+    line_starts: Vec<usize>,
+}
+
+impl<'a> DocumentPositions<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        let line_starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(offset, _)| offset + 1))
+            .collect();
+        Self { text, line_starts }
+    }
+
+    pub(crate) fn diagnostic(&self, finding: &Finding) -> Diagnostic {
+        diagnostic_with_range(
+            finding,
+            Range {
+                start: self.position(finding.location.start),
+                end: self.position(finding.location.end),
+            },
+        )
+    }
+
+    pub(crate) fn position(&self, pos: cc_finding::Position) -> Position {
+        let fallback = position_to_lsp(pos);
+        let line = fallback.line as usize;
+        let Some(&start) = self.line_starts.get(line) else {
+            return fallback;
+        };
+        let end = self
+            .line_starts
+            .get(line + 1)
+            .map_or(self.text.len(), |next| next - 1);
+        let offset = pos.offset as usize;
+        if !(start..=end).contains(&offset) || (offset == start && pos.column > 1) {
+            return fallback;
+        }
+        let content = &self.text.as_bytes()[start..end];
+        let content_end = start + content.strip_suffix(b"\r").unwrap_or(content).len();
+        let mut byte = offset.min(content_end);
+        while !self.text.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        Position {
+            character: self.text[start..byte].encode_utf16().count() as u32,
+            ..fallback
+        }
     }
 }
 
@@ -101,6 +155,17 @@ mod tests {
         ActionableMessage, Category, CostClaim, Evidence, FindingBuilder, Location, ProbeVersion,
         Remediation, Severity,
     };
+
+    #[test]
+    fn byte_ranges_become_utf16_columns_with_crlf() {
+        let text = "😀éx\r\nnext";
+        let positions = DocumentPositions::new(text);
+        let at = |line, offset| positions.position(cc_finding::Position::new(line, 1, offset));
+        assert_eq!(at(1, 4), Position::new(0, 2));
+        assert_eq!(at(1, 6), Position::new(0, 3));
+        assert_eq!(at(1, 8), Position::new(0, 4));
+        assert_eq!(at(2, 9), Position::new(1, 0));
+    }
 
     fn sample_finding(severity: Severity) -> Finding {
         FindingBuilder::new()

@@ -29,7 +29,7 @@ use tower_lsp::{Client, LanguageServer};
 
 use crate::analyser::Analyser;
 use crate::code_actions::build_code_actions;
-use crate::diagnostics::finding_to_diagnostic;
+use crate::diagnostics::DocumentPositions;
 use crate::error::LspError;
 
 /// Per-document state cached between an analyser pass and a later
@@ -81,7 +81,11 @@ impl CcLspServer {
     /// the protocol has no good place to surface them per-request.
     async fn refresh(&self, uri: Url, text: String, version: Option<i32>) {
         let findings = self.compute_findings(&uri, &text).await;
-        let diagnostics: Vec<Diagnostic> = findings.iter().map(finding_to_diagnostic).collect();
+        let positions = DocumentPositions::new(&text);
+        let diagnostics: Vec<Diagnostic> = findings
+            .iter()
+            .map(|finding| positions.diagnostic(finding))
+            .collect();
         self.cache_document(uri.clone(), text, findings);
         self.client
             .publish_diagnostics(uri, diagnostics, version)

@@ -36,7 +36,8 @@ forever-rules table in `README.md`.
 | `cc-kernel` | Orchestration — runs probes against a CPG |
 | `cc-cpg` | Schema (24 node + 12 edge types) |
 | `cc-cpg-store` | redb-backed graph store |
-| `cc-frontend` + `cc-frontend-{python,typescript,go,rust}` | Per-language tree-sitter lifters |
+| `cc-frontend` + `cc-frontend-{python,typescript,go,rust,cpp,shell,formats}` | Per-language tree-sitter lifters |
+| `cc-frontends` | Shared path and shebang dispatch for the CLI, kernel, LSP and MCP |
 | `cc-incremental` | Salsa-based incremental query layer |
 | `cc-rules` + `cc-rules-tier0` | Rule trait + 16 forever rules |
 | `cc-finding` | Canonical Finding struct |

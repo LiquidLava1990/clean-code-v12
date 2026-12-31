@@ -58,7 +58,10 @@ mod runner;
 mod walker;
 
 pub use error::{KernelError, KernelResult};
-pub use language::{extension_is_tsx, frontend_for_path, is_supported_extension};
+pub use language::{
+    extension_is_tsx, frontend_for_path, frontend_for_source, is_supported_extension,
+    language_for_path, sample_extension, shell_interpreter, snippet_languages,
+};
 pub use report::{KernelRunReport, PerRuleTiming};
 pub use runner::Kernel;
 pub use walker::{walk_repo, WalkOutcome, DEFAULT_MAX_FILE_BYTES};

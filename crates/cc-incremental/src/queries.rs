@@ -39,7 +39,8 @@ pub use wrappers::{CachedCpg, CachedFindings, CachedTree};
 pub fn parsed_tree(db: &dyn CcDb, file: FileInput) -> CachedTree {
     let (content, language) = file_inputs(db, file);
     log_recompute("parsed_tree", language, Some(content.len()));
-    let tree = db.parse_with_frontend(language, content);
+    let path = file.path(db);
+    let tree = db.parse_with_frontend(language, content, &path.0);
     CachedTree(Arc::new(tree))
 }
 

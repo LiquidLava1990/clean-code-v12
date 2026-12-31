@@ -1,0 +1,16 @@
+[package]
+name = "cc-frontend-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Clean Code V12 shell frontend"
+
+[dependencies]
+cc-cpg = { path = "../cc-cpg" }
+cc-frontend = { path = "../cc-frontend" }
+tree-sitter.workspace = true
+tree-sitter-bash.workspace = true
+
+[lints]
+workspace = true

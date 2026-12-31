@@ -131,14 +131,18 @@ impl<'s> Imports<'s> {
     /// Resolve an identifier or attribute chain rooted at an import.
     pub fn qualified_name(&self, node: Node<'_>) -> Option<String> {
         match node.kind() {
-            "identifier" => Some(self.resolve(node)?.target.clone()),
-            "attribute" => {
-                let object = self.qualified_name(node.child_by_field_name("object")?)?;
-                let member = text(node.child_by_field_name("attribute")?, self.source);
-                Some(format!("{object}.{member}"))
-            }
+            "identifier" => self.resolve(node).map(|binding| binding.target.clone()),
+            "attribute" => self.qualified_attribute(node),
             _ => None,
         }
+    }
+
+    /// `object.member` where `object` itself resolves to an import.
+    fn qualified_attribute(&self, node: Node<'_>) -> Option<String> {
+        let object = node.child_by_field_name("object")?;
+        let member = node.child_by_field_name("attribute")?;
+        let prefix = self.qualified_name(object)?;
+        Some(format!("{prefix}.{}", text(member, self.source)))
     }
 
     fn binding(&self, name: Node<'_>) -> Option<Option<&Binding>> {

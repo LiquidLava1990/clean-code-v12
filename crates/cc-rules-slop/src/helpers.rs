@@ -6,7 +6,7 @@
 //! local. Helpers that would help other packs belong upstream in
 //! `cc_frontend::query` instead.
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use cc_cpg::{CpgWriteBatch, NodeId, NodeKind};
 use cc_finding::{
     ActionableMessage, Category, Confidence, CostClaim, Evidence, Finding, FindingBuilder,
@@ -36,18 +36,6 @@ pub(crate) fn enclosing_file_path(batch: &CpgWriteBatch, mut id: NodeId) -> Opti
     for _ in 0..256_u16 {
         if node_kind(batch, id) == Some(NodeKind::File) {
             return string_prop(batch, id, "path").map(Utf8PathBuf::from);
-        }
-        id = ast_parent(batch, id)?;
-    }
-    None
-}
-
-/// Look up the enclosing file's `language` property, walking parents.
-#[must_use]
-pub(crate) fn enclosing_language(batch: &CpgWriteBatch, mut id: NodeId) -> Option<String> {
-    for _ in 0..256_u16 {
-        if node_kind(batch, id) == Some(NodeKind::File) {
-            return string_prop(batch, id, "language").map(str::to_owned);
         }
         id = ast_parent(batch, id)?;
     }
@@ -196,7 +184,7 @@ fn prefix_is_vague_or_single_segment(prefix: &str) -> bool {
 /// fixtures (a `*_helper` test fn name is intentional, a comment that
 /// restates `parses_hello_world` is a documentation choice).
 #[must_use]
-pub(crate) fn is_test_file_path(path: &Utf8PathBuf) -> bool {
+pub(crate) fn is_test_file_path(path: &Utf8Path) -> bool {
     let s = path.as_str().replace('\\', "/");
     let lower = s.to_ascii_lowercase();
     if lower.contains("/tests/")

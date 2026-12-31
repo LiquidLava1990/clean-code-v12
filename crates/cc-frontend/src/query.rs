@@ -5,16 +5,53 @@
 //! resolution, type inference, call resolution) need without each one
 //! re-implementing edge filtering.
 //!
-//! The implementations are O(N) over the full batch — fine for per-file
-//! resolution at construction time. The persistent store (`cc-cpg-store`,
-//! Phase 1 W1.T3) provides indexed equivalents for repo-wide queries.
+//! Nodes in a normal batch have dense IDs. One-off edge queries scan the
+//! batch, and the resolution passes use `AstIndex` for repeated AST walks.
 
 use cc_cpg::{CpgWriteBatch, Edge, EdgeKind, Node, NodeId, NodeKind, Range, Value};
+use std::collections::HashMap;
 
 /// Look up a node by id.
 #[must_use]
 pub fn node_by_id(batch: &CpgWriteBatch, id: NodeId) -> Option<&Node> {
-    batch.nodes().iter().find(|n| n.id == id)
+    let position = id
+        .get()
+        .checked_sub(1)
+        .and_then(|i| usize::try_from(i).ok());
+    position
+        .and_then(|index| batch.nodes().get(index))
+        .filter(|node| node.id == id)
+        .or_else(|| batch.nodes().iter().find(|node| node.id == id))
+}
+
+/// Ordered AST adjacency for resolution passes that repeatedly walk a batch.
+pub(crate) struct AstIndex {
+    parents: HashMap<NodeId, NodeId>,
+    children: HashMap<NodeId, Vec<NodeId>>,
+}
+
+impl AstIndex {
+    pub(crate) fn new(batch: &CpgWriteBatch) -> Self {
+        let mut parents = HashMap::new();
+        let mut children: HashMap<_, Vec<_>> = HashMap::new();
+        for edge in batch
+            .edges()
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::AST_PARENT)
+        {
+            parents.entry(edge.from).or_insert(edge.to);
+            children.entry(edge.to).or_default().push(edge.from);
+        }
+        Self { parents, children }
+    }
+
+    pub(crate) fn parent(&self, node: NodeId) -> Option<NodeId> {
+        self.parents.get(&node).copied()
+    }
+
+    pub(crate) fn children(&self, node: NodeId) -> &[NodeId] {
+        self.children.get(&node).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Return the kind of the node with the given id, if it exists in the batch.
@@ -96,7 +133,7 @@ pub fn first_outgoing_target(batch: &CpgWriteBatch, id: NodeId, kind: EdgeKind) 
     outgoing_edges_of_kind(batch, id, kind).next().map(|e| e.to)
 }
 
-/// Convenience: AST parent of `id` (the `to` end of the outgoing AST_PARENT).
+/// Convenience: AST parent of `id` (the `to` end of the outgoing `AST_PARENT`).
 ///
 /// CPG semantics: `AST_PARENT` points from child → parent, so the parent
 /// lives at the edge's `to` end.
@@ -105,11 +142,8 @@ pub fn ast_parent(batch: &CpgWriteBatch, id: NodeId) -> Option<NodeId> {
     first_outgoing_target(batch, id, EdgeKind::AST_PARENT)
 }
 
-/// Convenience: every direct AST child of `parent` (incoming AST_PARENT).
-pub fn ast_children<'b>(
-    batch: &'b CpgWriteBatch,
-    parent: NodeId,
-) -> impl Iterator<Item = NodeId> + 'b {
+/// Convenience: every direct AST child of `parent` (incoming `AST_PARENT`).
+pub fn ast_children(batch: &CpgWriteBatch, parent: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     incoming_edges_of_kind(batch, parent, EdgeKind::AST_PARENT).map(|e| e.from)
 }
 

@@ -137,7 +137,7 @@ fn dispatch_item(
     parent: NodeId,
 ) -> Option<NodeId> {
     match node.kind() {
-        "function_item" | "function_signature_item" => {
+        "function_item" | "function_signature_item" | "closure_expression" => {
             Some(function::lift_function(ctx, store, node, parent))
         }
         "impl_item" => Some(function::lift_impl(ctx, store, node, parent)),

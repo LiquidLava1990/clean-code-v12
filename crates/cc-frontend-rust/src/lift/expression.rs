@@ -2,7 +2,7 @@
 //! let / assignment statements.
 
 use cc_cpg::{CpgWriteBatch, NodeBuilder, NodeId, NodeKind, Value};
-use cc_frontend::lift_helpers::{intern_string, range_from_ts_range};
+use cc_frontend::lift_helpers::{intern_string, range_from_ts_range, syntax_list_entries};
 use tree_sitter::Node as TsNode;
 
 use crate::lift::context::LiftCtx;
@@ -20,7 +20,7 @@ pub(crate) fn lift_call(
     let callee_text = callee_text_for(node, ctx.bytes());
     let arg_count = node
         .child_by_field_name("arguments")
-        .map_or(0u64, |n| n.named_child_count() as u64);
+        .map_or(0, |args| syntax_list_entries(args).count() as u64);
     let is_dynamic = is_dynamic_call(&callee_text);
     let info = CallInfo {
         callee_text,
@@ -30,6 +30,7 @@ pub(crate) fn lift_call(
     };
     let id = build_call_node(store, node, &info);
     lift_call_arguments(ctx, store, node, id);
+    lift_call_receiver(ctx, store, node, id);
     id
 }
 
@@ -136,6 +137,45 @@ fn is_dynamic_call(callee_text: &str) -> bool {
     // call-graph builder. We treat any path starting with `dyn ` or
     // containing the canonical `Box<dyn` / `&dyn` markers as dynamic.
     callee_text.starts_with("dyn ") || callee_text.contains("dyn ")
+}
+
+/// Keep the receiver expression so chained calls remain in the graph.
+fn lift_call_receiver(
+    ctx: &mut LiftCtx<'_>,
+    store: &mut CpgWriteBatch,
+    call: TsNode<'_>,
+    id: NodeId,
+) {
+    let Some(callee) = call.child_by_field_name("function") else {
+        return;
+    };
+    let member = if callee.kind() == "generic_function" {
+        callee.child_by_field_name("function")
+    } else {
+        Some(callee)
+    };
+    let receiver = member
+        .filter(|node| node.kind() == "field_expression")
+        .and_then(|node| node.child_by_field_name("value"))
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                "call_expression"
+                    | "method_call_expression"
+                    | "parenthesized_expression"
+                    | "unary_expression"
+                    | "binary_expression"
+                    | "index_expression"
+                    | "field_expression"
+                    | "reference_expression"
+                    | "type_cast_expression"
+                    | "try_expression"
+                    | "await_expression"
+            )
+        });
+    if let Some(receiver_id) = receiver.and_then(|node| lift_node(ctx, store, node, id)) {
+        parent_edge(store, receiver_id, id);
+    }
 }
 
 /// Lift the named children of a call's `arguments` node so each argument

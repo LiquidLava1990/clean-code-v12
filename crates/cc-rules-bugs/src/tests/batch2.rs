@@ -582,3 +582,331 @@ def test_faults_can_duplicate():
     );
     assert_eq!(findings[0].severity, cc_finding::Severity::Nit);
 }
+
+#[test]
+fn one_ticket_per_refusal_checks_filing_inside_the_called_helper() {
+    let source = br#"def file_ticket(sink):
+    def unused():
+        sink.fault("WRITE", "failed")
+    return None
+
+def record_refusal(sink):
+    sink.fault("WRITE", "failed")
+
+def refuse(sink):
+    try:
+        run()
+    except OSError:
+        file_ticket(sink)
+        record_refusal(sink)
+        sink.fault("DIRECT", "failed")
+"#;
+    let findings = batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|hit| hit.location.start.line)
+            .collect::<Vec<_>>(),
+        [14, 15]
+    );
+}
+
+#[test]
+fn one_ticket_per_refusal_follows_helpers_by_filing_shape() {
+    let source = br#"class Worker:
+    def ring_bell(self, sink, code):
+        detail = describe(code)
+        sink.fault(code, detail)
+
+    def refuse(self, sink):
+        try:
+            run()
+        except OSError:
+            self.ring_bell(sink, "WRITE")
+
+class Guarded:
+    def ring_bell(self, sink, code):
+        if code in self.seen:
+            return
+        self.seen.add(code)
+        sink.fault(code, "failed")
+
+    def refuse(self, sink):
+        try:
+            run()
+        except OSError:
+            self.ring_bell(sink, "WRITE")
+"#;
+    let findings = batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|hit| hit.location.start.line)
+            .collect::<Vec<_>>(),
+        [10]
+    );
+}
+
+#[test]
+fn one_ticket_per_refusal_accepts_delegated_dedupe() {
+    let source = br#"from typing import Protocol
+
+class FileProtocol(Protocol):
+    def file(self, name): ...
+
+class Ledger:
+    def file(self, sink, code):
+        with self.lock:
+            if code in self.seen:
+                return
+            self.seen.add(code)
+        sink.fault(code, "failed")
+
+def ring_bell(ledger: Ledger, sink, code):
+    ledger.file(sink, code)
+    return False
+
+def refuse(ledger, sink):
+    try:
+        run()
+    except OSError:
+        ring_bell(ledger, sink, "WRITE")
+
+def reserve_file(files: FileProtocol, name):
+    files.file(name)
+    return False
+
+def use_file(files, name):
+    try:
+        run()
+    except OSError:
+        reserve_file(files, name)
+"#;
+    assert!(batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source).is_empty());
+}
+
+#[test]
+fn one_ticket_per_refusal_follows_transitive_local_helpers() {
+    let source = br#"def run():
+    try:
+        read()
+    except OSError:
+        end_early()
+
+def end_early():
+    record()
+
+def record():
+    end_early()
+    sink.fault("READ", "failed")
+"#;
+    let findings = batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|hit| hit.location.start.line)
+            .collect::<Vec<_>>(),
+        [5]
+    );
+}
+
+/// Guarded, recursive and mutually recursive helpers on refusal paths.
+const GUARDED_AND_CYCLIC_HELPERS: &[u8] = br#"def run():
+    try:
+        read()
+    except OSError:
+        end_early()
+        cycle()
+
+def end_early():
+    record()
+
+def record():
+    if _already_seen():
+        return
+    sink.fault("READ", "failed")
+
+def cycle():
+    again()
+
+def again():
+    cycle()
+
+class Worker:
+    def run(self, detail):
+        try:
+            read()
+        except OSError:
+            self.end_early(detail)
+
+    def end_early(self, detail):
+        if self._fresh(detail):
+            self.record(detail)
+
+    def record(self, detail):
+        self.sink.fault("READ", detail)
+
+    def _fresh(self, detail):
+        with self.lock:
+            if detail in self.marks:
+                return False
+            if len(self.order) >= self.cap:
+                self.marks.discard(self.order.popleft())
+            self.order.append(detail)
+            self.marks.add(detail)
+            return True
+
+class RecursiveRecorder:
+    def run(self):
+        try:
+            read()
+        except OSError:
+            self.file()
+
+    def file(self):
+        self.relay()
+        if _already_seen():
+            return
+        sink.fault("READ", "failed")
+
+    def relay(self):
+        self.file()
+"#;
+
+#[test]
+fn one_ticket_per_refusal_leaves_guarded_and_cyclic_helpers_clean() {
+    let source = GUARDED_AND_CYCLIC_HELPERS;
+    assert!(batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source).is_empty());
+}
+
+#[test]
+fn one_ticket_per_refusal_reports_concrete_protocol_file_method() {
+    let source = br#"from typing import Protocol
+
+class Recorder(Protocol):
+    def file(self, code, detail):
+        ...
+        self.entries.append((code, detail))
+
+    def fault(self, code, detail):
+        f"{record(code, detail)}"
+
+def run(sink: Recorder):
+    try:
+        read()
+    except OSError:
+        forward(sink)
+        sink.fault("READ", "failed")
+
+def forward(sink: Recorder):
+    sink.file("READ", "failed")
+"#;
+    let findings = batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|hit| hit.location.start.line)
+            .collect::<Vec<_>>(),
+        [15, 16]
+    );
+}
+
+#[test]
+fn one_ticket_per_refusal_exempts_protocol_stubs_by_body_shape() {
+    let source = br#"from typing import Protocol
+
+class Recorder(Protocol):
+    def report_fault(self, code, detail):
+        ...
+    def ticket(self, code, detail):
+        "Declare the ticket interface."
+    def fault(self, code, detail):
+        "Declare the fault interface."
+        ...
+
+def run(sink: Recorder):
+    try:
+        read()
+    except OSError:
+        sink.report_fault("READ", "failed")
+        sink.ticket("READ", "failed")
+        forward(sink)
+
+def forward(sink: Recorder):
+    sink.fault("READ", "failed")
+"#;
+    assert!(batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source).is_empty());
+}
+
+#[test]
+fn one_ticket_per_refusal_keeps_cached_helper_results_depth_specific() {
+    let source = br#"def run():
+    try:
+        read()
+    except OSError:
+        entry()
+
+def entry():
+    left()
+    right()
+    shared()
+
+def left():
+    long_path()
+
+def right():
+    long_path()
+
+def long_path():
+    shared()
+
+def shared():
+    relay()
+
+def relay():
+    final_step()
+
+def final_step():
+    sink.fault("READ", "failed")
+"#;
+    let findings = batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|hit| hit.location.start.line)
+            .collect::<Vec<_>>(),
+        [5]
+    );
+}
+
+#[test]
+fn one_ticket_per_refusal_requires_protocol_imports_for_stubs() {
+    let source = br#"from typing_extensions import Protocol as Interface
+from unrelated import Protocol as Unrelated
+
+class Recorder(Protocol):
+    def fault(self, code, detail): ...
+
+class OtherRecorder(Unrelated):
+    def fault(self, code, detail): ...
+
+class RecorderInterface(Interface):
+    def fault(self, code, detail): ...
+
+def run(bare: Recorder, other: OtherRecorder, interface: RecorderInterface):
+    try:
+        read()
+    except OSError:
+        bare.fault("READ", "failed")
+        other.fault("READ", "failed")
+        interface.fault("READ", "failed")
+"#;
+    let findings = batch2_findings("cc.bug.one_ticket_per_refusal", "app/worker.py", source);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|hit| hit.location.start.line)
+            .collect::<Vec<_>>(),
+        [17, 18]
+    );
+}

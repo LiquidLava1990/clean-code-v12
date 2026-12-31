@@ -20,7 +20,7 @@ pub(crate) struct Definition<'a> {
     pub(crate) node: Node<'a>,
     pub(crate) source: &'a str,
     pub(crate) imports: &'a Imports<'a>,
-    path: &'a Utf8Path,
+    pub(crate) path: &'a Utf8Path,
 }
 
 impl Syntax<'_> {

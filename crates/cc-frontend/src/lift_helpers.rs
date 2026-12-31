@@ -10,6 +10,16 @@
 
 use cc_cpg::{CpgWriteBatch, NodeBuilder, NodeId, NodeKind, Position, Range, Value};
 
+/// Iterate significant named entries of a parsed list, skipping comments and
+/// other tree-sitter extras that do not occupy a parameter or argument slot.
+pub fn syntax_list_entries(
+    node: tree_sitter::Node<'_>,
+) -> impl DoubleEndedIterator<Item = tree_sitter::Node<'_>> {
+    (0..node.named_child_count())
+        .filter_map(move |index| node.named_child(index))
+        .filter(|child| !child.is_extra())
+}
+
 /// Convert a tree-sitter byte-/point-range into a CPG [`Position`].
 ///
 /// Tree-sitter rows are 0-indexed; the CPG schema is 1-indexed. We add one

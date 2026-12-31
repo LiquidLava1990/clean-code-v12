@@ -1,0 +1,21 @@
+[package]
+name = "cc-frontends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared language dispatch for Clean Code V12"
+
+[dependencies]
+camino.workspace = true
+cc-frontend = { path = "../cc-frontend" }
+cc-frontend-cpp = { path = "../cc-frontend-cpp" }
+cc-frontend-formats = { path = "../cc-frontend-formats" }
+cc-frontend-go = { path = "../cc-frontend-go" }
+cc-frontend-python = { path = "../cc-frontend-python" }
+cc-frontend-rust = { path = "../cc-frontend-rust" }
+cc-frontend-shell = { path = "../cc-frontend-shell" }
+cc-frontend-typescript = { path = "../cc-frontend-typescript" }
+
+[lints]
+workspace = true

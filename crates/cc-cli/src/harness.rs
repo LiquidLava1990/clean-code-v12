@@ -376,19 +376,25 @@ fn inject_testpaths(existing: &str) -> String {
 /// On Windows we try `python` then `python3`; on other OSes we still try
 /// both because `python3` is the more common modern symlink.
 fn python_command() -> Result<Command> {
-    for candidate in ["python", "python3"] {
-        if probe_python(candidate) {
-            return Ok(Command::new(candidate));
-        }
-    }
-    Err(harness_error(
-        "python interpreter not found on PATH",
-        "install Python 3.10+ and ensure `python` or `python3` is on PATH, then retry",
-    ))
+    PYTHON_INTERPRETERS
+        .iter()
+        .find(|interpreter| probe_python(&mut interpreter()))
+        .map(|interpreter| interpreter())
+        .ok_or_else(|| {
+            harness_error(
+                "python interpreter not found on PATH",
+                "install Python 3.10+ and ensure `python` or `python3` is on PATH, then retry",
+            )
+        })
 }
 
-fn probe_python(bin: &str) -> bool {
-    Command::new(bin)
+/// Interpreter commands tried in order. Each builds a fresh `Command` from
+/// a fixed program name, so no caller-supplied text reaches the process.
+const PYTHON_INTERPRETERS: [fn() -> Command; 2] =
+    [|| Command::new("python"), || Command::new("python3")];
+
+fn probe_python(command: &mut Command) -> bool {
+    command
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -3,7 +3,7 @@
 
 [project]
 name = "clean-code-v12"
-languages = ["rust"]
+languages = ["rust", "python", "typescript"]
 marker = ".cc/config.toml"
 
 [ignore]
@@ -16,10 +16,6 @@ paths = [
     "crates/cc-test-fixtures/tests/fixtures/**",
     # G2 reference corpus — third-party repos cloned for benchmarking; not our code.
     "corpus/**",
-    # Editor integrations follow each editor's idiomatic style (JS/TS/JSON)
-    # rather than the Rust-kernel discipline this project's self-host gates;
-    # they ship with their own per-language linters configured in their dirs.
-    "editors/**",
     # `ccv12 harness` ships its Python templates as embedded string literals
     # (`include_str!`) inside the cc-cli binary. They are payloads, not
     # source — the runtime equivalents are scanned in the host repo where

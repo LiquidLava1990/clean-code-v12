@@ -32,7 +32,12 @@ use crate::inputs::{ContentHash, FileInput, RepoInput, RuleInput, Utf8PathBufWra
 #[salsa::db]
 pub trait CcDb: salsa::Database {
     /// Parse `content` using the registered frontend for `language`.
-    fn parse_with_frontend(&self, language: &str, content: &str) -> TreeSitterTree;
+    fn parse_with_frontend(
+        &self,
+        language: &str,
+        content: &str,
+        path: &camino::Utf8Path,
+    ) -> TreeSitterTree;
 
     /// Lift `tree` for `language` into a fresh [`CpgWriteBatch`].
     fn lift_with_frontend(
@@ -285,9 +290,16 @@ impl salsa::Database for CcDatabase {
 
 #[salsa::db]
 impl CcDb for CcDatabase {
-    fn parse_with_frontend(&self, language: &str, content: &str) -> TreeSitterTree {
-        self.with_frontend(language, |frontend| frontend.parse(content).ok())
-            .unwrap_or_else(|| empty_tree(language))
+    fn parse_with_frontend(
+        &self,
+        language: &str,
+        content: &str,
+        path: &camino::Utf8Path,
+    ) -> TreeSitterTree {
+        self.with_frontend(language, |frontend| {
+            frontend.parse_with_path(content, path).ok()
+        })
+        .unwrap_or_else(|| empty_tree(language))
     }
 
     fn lift_with_frontend(

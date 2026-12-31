@@ -3,32 +3,26 @@
 //! at function-definition time, freezing whatever the call returned at
 //! import time and silently using that frozen value across every call.
 //!
-//! Mirrors ruff `B008` (function-call-in-default-argument).
-//!
-//! Phase-9 detector: scan every Python file once for `def NAME(` lines
-//! containing a parameter default that looks like a function call.
-//! Whitelist the standard idiomatic exceptions (`field(...)`, `Field(...)`,
-//! `fastapi.Depends(...)`, `Query(...)`, `Body(...)`, `Header(...)`,
-//! `Cookie(...)`, `Path(...)`, `File(...)`, `Form(...)` from FastAPI /
-//! pydantic / dataclasses).
+//! Inspect parameter default expressions as Python syntax, including
+//! defaults that span lines. FastAPI and dataclass factories may be
+//! intentionally evaluated at definition time.
 
-use camino::Utf8PathBuf;
-use cc_cpg::NodeKind;
-use cc_finding::{Confidence, Finding, Position, Remediation, Severity};
-use cc_frontend::query::{nodes_of_kind, string_prop};
+use camino::Utf8Path;
+use cc_finding::{Confidence, Finding, Remediation, Severity};
+use cc_frontend_python::syntax::{children, text, Imports};
 use cc_rules::{Rule, RuleContext};
+use tree_sitter::Node;
 
 use crate::helpers::{
     build_finding, is_test_file_path, looks_like_rule_pack_source, BugFindingBlueprint,
 };
+use crate::python_calls::{ancestors, field, location, scan_nodes};
 
 /// Family-3 probe `cc.bug.fn_call_in_default_arg`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FnCallInDefaultArgRule;
 
-/// Idiomatic exceptions that ruff B008 also whitelists. Lowercased
-/// before comparison.
-const ALLOWED_CALLEES: &[&str] = &[
+const FRAMEWORK_FACTORIES: &[&str] = &[
     "field",
     "depends",
     "query",
@@ -59,126 +53,98 @@ impl Rule for FnCallInDefaultArgRule {
         "Python function parameter with a function-call default value"
     }
     fn run(&self, ctx: &RuleContext<'_>) -> Vec<Finding> {
-        let mut out = Vec::new();
-        for file_node in nodes_of_kind(ctx.batch, NodeKind::File) {
-            let Some(path) = string_prop(ctx.batch, file_node.id, "path").map(Utf8PathBuf::from)
-            else {
-                continue;
-            };
-            if path.extension() != Some("py") {
-                continue;
-            }
-            if is_test_file_path(&path) || looks_like_rule_pack_source(&path) {
-                continue;
-            }
-            scan_file(ctx, &path, &mut out);
-        }
-        out
+        scan_nodes(
+            ctx,
+            |path, _| !is_test_file_path(path) && !looks_like_rule_pack_source(path),
+            |node| matches!(node.kind(), "default_parameter" | "typed_default_parameter"),
+            check_default,
+        )
     }
 }
 
-fn scan_file(ctx: &RuleContext<'_>, path: &Utf8PathBuf, out: &mut Vec<Finding>) {
-    let bytes = ctx.source.get(path.as_path());
-    if bytes.is_empty() {
-        return;
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    for (line_idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with("def ") && !trimmed.starts_with("async def ") {
-            continue;
-        }
-        if let Some(callee) = find_call_default(line) {
-            out.push(emit(path.clone(), line_idx + 1, line, callee));
-        }
-    }
+fn check_default(
+    path: &Utf8Path,
+    source: &str,
+    imports: &Imports<'_>,
+    parameter: Node<'_>,
+) -> Option<Finding> {
+    let value = field(parameter, "value")?;
+    let (call, callee) = calls_during_definition(value).find_map(|call| {
+        let callee = field(call, "function")?;
+        (!is_allowed(call, callee, source, imports)).then_some((call, callee))
+    })?;
+    Some(emit(path, source, parameter, call, text(callee, source)))
 }
 
-/// Locate the first `=<callee>(` segment inside the parameter list.
-fn find_call_default(line: &str) -> Option<String> {
-    let bytes = line.as_bytes();
-    let open = line.find('(')?;
-    let mut depth: i32 = 1;
-    let mut idx = open + 1;
-    while idx < bytes.len() && depth > 0 {
-        update_depth(bytes[idx], &mut depth);
-        if is_top_level_assign(bytes, idx, depth) {
-            if let Some(callee) = check_default(&line[idx + 1..]) {
-                return Some(callee);
+fn signature_owner(parameter: Node<'_>, source: &str) -> Option<String> {
+    let mut owners: Vec<_> = ancestors(parameter)
+        .filter_map(|node| match node.kind() {
+            "function_definition" | "class_definition" => {
+                field(node, "name").map(|name| text(name, source))
+            }
+            "lambda" => Some("<lambda>"),
+            _ => None,
+        })
+        .collect();
+    owners.reverse();
+    (!owners.is_empty()).then(|| owners.join("."))
+}
+
+fn calls_during_definition(value: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut pending = vec![value];
+    std::iter::from_fn(move || {
+        while let Some(node) = pending.pop() {
+            pending.extend(eager_children(node).into_iter().rev());
+            if node.kind() == "call" {
+                return Some(node);
             }
         }
-        idx += 1;
-    }
-    None
+        None
+    })
 }
 
-fn update_depth(byte: u8, depth: &mut i32) {
-    match byte {
-        b'(' | b'[' | b'{' => *depth += 1,
-        b')' | b']' | b'}' => *depth -= 1,
-        _ => {}
+fn eager_children(node: Node<'_>) -> Vec<Node<'_>> {
+    match node.kind() {
+        // Any defaults on the lambda's own parameters are scanned separately.
+        "lambda" => Vec::new(),
+        // Python evaluates only the first iterable as it creates a generator.
+        "generator_expression" => children(node)
+            .find(|child| child.kind() == "for_in_clause")
+            .and_then(|clause| field(clause, "right"))
+            .into_iter()
+            .collect(),
+        _ => children(node).collect(),
     }
 }
 
-fn is_top_level_assign(bytes: &[u8], idx: usize, depth: i32) -> bool {
-    bytes[idx] == b'=' && depth == 1 && bytes.get(idx + 1).copied() != Some(b'=')
+fn is_allowed(call: Node<'_>, callee: Node<'_>, source: &str, imports: &Imports<'_>) -> bool {
+    if let Some(qualified) = imports.qualified_name(callee) {
+        return qualified.rsplit_once('.').is_some_and(|(module, name)| {
+            matches!(
+                module.split('.').next(),
+                Some("fastapi" | "dataclasses" | "pydantic")
+            ) && FRAMEWORK_FACTORIES.contains(&name.to_ascii_lowercase().as_str())
+        });
+    }
+    if callee.kind() != "identifier" || imports.has_binding(callee) {
+        return false;
+    }
+    let name = text(callee, source);
+    FRAMEWORK_FACTORIES.contains(&name.to_ascii_lowercase().as_str())
+        || (name == "frozenset"
+            && field(call, "arguments").is_some_and(|args| children(args).next().is_none()))
 }
 
-fn check_default(rest: &str) -> Option<String> {
-    let after = rest.trim_start();
-    let callee = match_call(after)?;
-    if is_allowed(&callee) {
-        return None;
-    }
-    Some(callee)
-}
-
-/// If `after_eq` looks like `Name(...)` or `mod.Name(...)`, return the
-/// dotted callee text.
-fn match_call(after_eq: &str) -> Option<String> {
-    let mut end = 0usize;
-    for (idx, ch) in after_eq.char_indices() {
-        if ch.is_alphanumeric() || ch == '_' || ch == '.' {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
-        return None;
-    }
-    let callee = &after_eq[..end];
-    if callee.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let rest = &after_eq[end..];
-    if !rest.starts_with('(') {
-        return None;
-    }
-    Some(callee.to_owned())
-}
-
-fn is_allowed(callee: &str) -> bool {
-    let last = callee
-        .rsplit('.')
-        .next()
-        .unwrap_or(callee)
-        .to_ascii_lowercase();
-    ALLOWED_CALLEES.iter().any(|name| *name == last)
-}
-
-fn emit(path: Utf8PathBuf, line_no: usize, line: &str, callee: String) -> Finding {
-    let pos = Position::new(line_no as u32, 1, 0);
-    let location = cc_finding::Location {
-        file: path,
-        start: pos,
-        end: pos,
-        node_id: None,
-        function_qualified_name: None,
-    };
-    let snippet: String = line.trim().chars().take(180).collect();
+fn emit(
+    path: &Utf8Path,
+    source: &str,
+    parameter: Node<'_>,
+    call: Node<'_>,
+    callee: &str,
+) -> Finding {
+    let snippet: String = text(parameter, source).chars().take(180).collect();
+    let mut location = location(path, call);
+    location.function_qualified_name = signature_owner(parameter, source);
     build_finding(BugFindingBlueprint {
         rule_id: "cc.bug.fn_call_in_default_arg",
         severity: Severity::Required,

@@ -102,7 +102,7 @@ fn cc_check_descriptor() -> ToolDescriptor {
                 },
                 "language": {
                     "type": "string",
-                    "enum": ["python", "typescript", "javascript", "go", "rust"],
+                    "enum": cc_kernel::snippet_languages().collect::<Vec<_>>(),
                     "description": "Language for `content`. Required when `content` is set."
                 }
             },

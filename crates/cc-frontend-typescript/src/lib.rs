@@ -2,10 +2,8 @@
 //! language frontend.
 //!
 //! This crate implements [`LanguageFrontend`] for the TypeScript family: it
-//! parses source via `tree-sitter-typescript` (selecting `LANGUAGE_TYPESCRIPT`
-//! for `.ts` / `.mts` / `.cts` / `.js` / `.mjs` / `.cjs` and `LANGUAGE_TSX`
-//! for `.tsx` / `.jsx`) and lifts the resulting concrete syntax tree into a
-//! [`cc_cpg::CpgWriteBatch`].
+//! selects the TypeScript, TSX, or JavaScript grammar by extension and lifts
+//! the concrete syntax tree into a [`cc_cpg::CpgWriteBatch`].
 //!
 //! # Coverage
 //!
@@ -65,8 +63,8 @@ pub const LANGUAGE_ID: &str = "typescript";
 /// File extensions handled by [`TypescriptFrontend`] (without leading `.`).
 ///
 /// Order matters for documentation only — extension lookup is unordered.
-/// `tsx` and `jsx` route to `LANGUAGE_TSX`; the rest route to
-/// `LANGUAGE_TYPESCRIPT`. See [`parser::is_tsx_extension`].
+/// `tsx` selects the TSX grammar. `js`, `jsx`, `mjs`, and `cjs` select the
+/// JavaScript grammar, which supports JSX as well.
 pub const FILE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
 /// TypeScript / TSX / JavaScript frontend.
@@ -101,6 +99,19 @@ impl LanguageFrontend for TypescriptFrontend {
         parser::parse_typescript(source, false)
     }
 
+    fn parse_with_extension(
+        &self,
+        source: &str,
+        extension: Option<&str>,
+    ) -> Result<TreeSitterTree, ParseError> {
+        match extension.map(str::to_ascii_lowercase).as_deref() {
+            Some("ts" | "mts" | "cts") => parser::parse_typescript(source, false),
+            Some("tsx") => self.parse_tsx(source),
+            Some("js" | "jsx" | "mjs" | "cjs") => parser::parse_javascript(source),
+            _ => self.parse(source),
+        }
+    }
+
     fn lift(
         &self,
         tree: &TreeSitterTree,
@@ -117,9 +128,7 @@ impl LanguageFrontend for TypescriptFrontend {
 impl TypescriptFrontend {
     /// Parse `source` using the TSX grammar variant.
     ///
-    /// Use this when the originating file extension is `.tsx` or `.jsx`;
-    /// the TSX grammar accepts a strict superset of the TypeScript grammar
-    /// at the cost of a small overhead, so we keep the two paths separate.
+    /// Use this when the source is TypeScript with JSX.
     ///
     /// # Errors
     ///
@@ -141,5 +150,44 @@ mod tests {
         assert!(f.file_extensions().contains(&"tsx"));
         assert!(f.file_extensions().contains(&"jsx"));
         assert!(f.file_extensions().contains(&"mjs"));
+    }
+
+    #[test]
+    fn javascript_extensions_reject_typescript_annotations() {
+        let frontend = TypescriptFrontend::new();
+        let source = "const value: number = 42;";
+        for extension in ["js", "JSX", "mjs", "cjs"] {
+            let tree = frontend
+                .parse_with_extension(source, Some(extension))
+                .expect("parse");
+            assert!(
+                tree.has_parse_errors(),
+                "accepted TypeScript for {extension}"
+            );
+        }
+        for extension in ["ts", "tsx", "mts", "cts"] {
+            let tree = frontend
+                .parse_with_extension(source, Some(extension))
+                .expect("parse");
+            assert!(
+                !tree.has_parse_errors(),
+                "rejected TypeScript for {extension}"
+            );
+        }
+    }
+
+    #[test]
+    fn javascript_extensions_keep_jsx_and_comparison_expressions() {
+        let frontend = TypescriptFrontend::new();
+        let source = "const view = <p>café</p>; const result = left < middle > (right);";
+        for extension in ["js", "jsx"] {
+            let tree = frontend
+                .parse_with_extension(source, Some(extension))
+                .expect("parse");
+            assert!(
+                !tree.has_parse_errors(),
+                "rejected JavaScript for {extension}"
+            );
+        }
     }
 }

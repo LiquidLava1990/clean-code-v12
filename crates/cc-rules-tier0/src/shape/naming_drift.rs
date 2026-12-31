@@ -13,8 +13,8 @@
 //!
 //! Names < 3 chars are skipped (loop counters, common abbreviations).
 
-use cc_cpg::{NodeId, NodeKind};
-use cc_finding::{Category, Confidence, Finding, Remediation, Severity};
+use cc_cpg::{NodeId, NodeKind, Value};
+use cc_finding::{Category, Confidence, Finding, Position, Remediation, Severity};
 use cc_frontend::query::{ast_parent, node_kind, nodes_of_kind, string_prop};
 use cc_rules::{Rule, RuleContext};
 
@@ -54,31 +54,57 @@ impl Rule for NamingDriftRule {
             NodeKind::Parameter,
         ] {
             for node in nodes_of_kind(ctx.batch, kind) {
-                if let Some(finding) = check_name(ctx, node.id, kind) {
-                    out.push(finding);
-                }
+                check_node_names(ctx, node, &mut out);
             }
         }
         out
     }
 }
 
-fn check_name(ctx: &RuleContext<'_>, id: NodeId, kind: NodeKind) -> Option<Finding> {
-    let name = string_prop(ctx.batch, id, "name")?;
-    if name.len() < MIN_NAME_LEN {
-        return None;
+/// Check a node's own name, or each binding of a destructuring pattern
+/// (`pattern_bindings`, emitted by the Rust frontend) at its own span.
+fn check_node_names(ctx: &RuleContext<'_>, node: &cc_cpg::Node, out: &mut Vec<Finding>) {
+    if let Some(Value::Map(bindings)) = node.prop("pattern_bindings") {
+        out.extend(bindings.iter().filter_map(|(name, span)| {
+            let Value::Range(range) = span else {
+                return None;
+            };
+            check_name(ctx, node.id, node.kind, name, Some(*range))
+        }));
+    } else if let Some(name) = node.prop("name").and_then(Value::as_str) {
+        out.extend(check_name(ctx, node.id, node.kind, name, None));
     }
-    if name.starts_with('_') {
-        // Private / dunder / discard — convention is opt-out, not drift.
-        return None;
-    }
+}
+
+fn check_name(
+    ctx: &RuleContext<'_>,
+    id: NodeId,
+    kind: NodeKind,
+    raw: &str,
+    range: Option<cc_cpg::Range>,
+) -> Option<Finding> {
     let language = enclosing_language(ctx, id)?;
+    // A Rust raw identifier (`r#type`) is judged by the name after `r#`.
+    let name = if language == "rust" {
+        raw.strip_prefix("r#").unwrap_or(raw)
+    } else {
+        raw
+    };
+    // Private / dunder / discard names opt out of the convention check,
+    // and so do frontend placeholders such as `<closure>` or `<arrow>`.
+    if name.len() < MIN_NAME_LEN || name.starts_with('_') || is_placeholder_name(name) {
+        return None;
+    }
     let expected = expected_convention(&language, kind, ctx, id);
     if matches_convention(name, expected) {
         return None;
     }
     let path = enclosing_file_path(ctx.batch, id)?;
-    let location = location_from_node(ctx.batch, id, path);
+    let mut location = location_from_node(ctx.batch, id, path);
+    if let Some(span) = range {
+        location.start = Position::new(span.start.line, span.start.column, span.start.offset);
+        location.end = Position::new(span.end.line, span.end.column, span.end.offset);
+    }
     Some(build_finding(Tier0FindingBlueprint {
         rule_id: "cc.shape.naming_drift",
         category: Category::Shape,
@@ -101,6 +127,12 @@ fn check_name(ctx: &RuleContext<'_>, id: NodeId, kind: NodeKind) -> Option<Findi
         snippet: String::new(),
         weight: 1,
     }))
+}
+
+/// Synthetic names the lifters give unnamed callables (`<closure>`,
+/// `<arrow>`, `<lambda>`). They are not identifiers and cannot drift.
+fn is_placeholder_name(name: &str) -> bool {
+    name.starts_with('<') && name.ends_with('>')
 }
 
 #[derive(Debug, Clone, Copy)]

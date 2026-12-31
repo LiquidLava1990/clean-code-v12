@@ -2,6 +2,7 @@
 //! post-passes.
 
 use cc_cpg::{CpgWriteBatch, EdgeKind, NodeKind, Value};
+use cc_frontend::query::{ast_children, ast_parent, node_kind};
 use cc_frontend::{FileId, LanguageFrontend};
 use cc_frontend_rust::RustFrontend;
 
@@ -70,6 +71,49 @@ fn caller() {
         any_edge,
         "expected CG_CALLS edge to `helper` from `crate::helper()`"
     );
+}
+
+#[test]
+fn closure_body_resolves_its_call_and_parameter() {
+    let source = "fn helper(value: i32) -> i32 { value }
+fn caller() { Some(1).map::<i32, _>(|value: i32| Some(helper(value)).unwrap_or(0)).is_some(); }";
+    let batch = lift(source);
+    let closure = find_function(&batch, "<closure>");
+    let helper = find_function(&batch, "helper");
+    let param = ast_children(&batch, closure)
+        .find(|&child| node_kind(&batch, child) == Some(NodeKind::Parameter))
+        .expect("closure parameter");
+    let call = batch
+        .nodes()
+        .iter()
+        .find(|node| {
+            node.kind == NodeKind::Call && string_prop(node, "callee_ref") == Some("helper")
+        })
+        .expect("call inside closure");
+    let receiver = ast_parent(&batch, call.id).expect("call argument parent");
+    let chain = ast_parent(&batch, receiver).expect("chained method parent");
+    assert_eq!(ast_parent(&batch, chain), Some(closure));
+    assert!(batch
+        .edges()
+        .iter()
+        .any(|e| e.kind == EdgeKind::CG_CALLS && e.from == call.id && e.to == helper));
+    assert!(batch.edges().iter().any(|e| {
+        e.kind == EdgeKind::REFERENCES
+            && e.to == param
+            && ast_parent(&batch, e.from) == Some(call.id)
+    }));
+}
+
+#[test]
+fn a_wrapped_method_receiver_keeps_its_nested_function_call() {
+    let source = "fn allowed() -> bool { true }
+fn caller() -> Option<()> { (!allowed()).then_some(()) }";
+    let batch = lift(source);
+    let callee = find_function(&batch, "allowed");
+    assert!(batch
+        .edges()
+        .iter()
+        .any(|edge| edge.kind == EdgeKind::CG_CALLS && edge.to == callee));
 }
 
 #[test]

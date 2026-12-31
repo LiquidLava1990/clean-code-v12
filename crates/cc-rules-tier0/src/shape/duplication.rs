@@ -273,10 +273,19 @@ fn emit_unique_first_owner(
         if emitted.contains_key(&a) {
             continue;
         }
-        findings.push(build_dup_finding(&profiles[a], &profiles[b], shared));
+        let (left, right) = (&profiles[a], &profiles[b]);
+        if ranges_overlap(&left.location, &right.location) {
+            // A nested function shares the same physical text with its enclosing function.
+            continue;
+        }
+        findings.push(build_dup_finding(left, right, shared));
         emitted.insert(a, true);
     }
     findings
+}
+
+fn ranges_overlap(a: &Location, b: &Location) -> bool {
+    a.file == b.file && a.start.offset < b.end.offset && b.start.offset < a.end.offset
 }
 
 const fn ordered_pair(a: usize, b: usize) -> (usize, usize) {

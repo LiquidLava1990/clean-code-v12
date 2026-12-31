@@ -8,8 +8,15 @@ use cc_frontend_typescript::TypescriptFrontend;
 /// Helper: parse + lift a TS source string, returning the populated batch
 /// + the file node id.
 fn lift_ts(src: &str) -> (CpgWriteBatch, cc_cpg::NodeId) {
+    lift_source(src, None)
+}
+
+fn lift_source(src: &str, extension: Option<&str>) -> (CpgWriteBatch, cc_cpg::NodeId) {
     let frontend = TypescriptFrontend::new();
-    let tree = frontend.parse(src).expect("parse");
+    let tree = frontend
+        .parse_with_extension(src, extension)
+        .expect("parse");
+    assert!(!tree.has_parse_errors());
     let mut batch = CpgWriteBatch::new();
     let file_id = frontend
         .lift(&tree, src, &mut batch, FileId::new(1))
@@ -80,6 +87,113 @@ fn parses_hello_world() {
     let f = funcs[0];
     assert_eq!(string_prop(f, "name"), Some("main"));
     assert!(matches!(f.prop("line_start"), Some(Value::Uint(1))));
+}
+
+#[test]
+fn javascript_lifts_class_arrows_and_default_parameters() {
+    let source = "class Sample { build = (count = 2, ...rest) => count; }";
+    let (batch, _) = lift_source(source, Some("js"));
+    assert!(batch
+        .nodes()
+        .iter()
+        .any(|node| node.kind == NodeKind::Method && string_prop(node, "name") == Some("build")));
+    assert!(batch
+        .nodes()
+        .iter()
+        .any(|node| node.kind == NodeKind::Parameter
+            && string_prop(node, "name") == Some("count")
+            && string_prop(node, "default") == Some("2")));
+    assert!(batch
+        .nodes()
+        .iter()
+        .any(|node| node.kind == NodeKind::Parameter
+            && string_prop(node, "name") == Some("rest")
+            && bool_prop(node, "is_rest") == Some(true)));
+}
+
+#[test]
+fn unparenthesized_arrow_parameter_has_position_signature_and_parent() {
+    for extension in ["js", "jsx", "cjs", "mjs", "ts", "tsx", "cts", "mts"] {
+        let (batch, _) = lift_source("const convert = async café => café;", Some(extension));
+        let arrow = batch
+            .nodes()
+            .iter()
+            .find(|n| n.kind == NodeKind::Function)
+            .expect("arrow");
+        let parameter = batch
+            .nodes()
+            .iter()
+            .find(|n| n.kind == NodeKind::Parameter)
+            .expect("parameter");
+        assert_eq!(count_kind(&batch, NodeKind::Parameter), 1, "{extension}");
+        assert_eq!(string_prop(parameter, "name"), Some("café"), "{extension}");
+        assert!(
+            matches!(parameter.prop("position"), Some(Value::Uint(0))),
+            "{extension}"
+        );
+        assert_eq!(
+            string_prop(arrow, "signature"),
+            Some("convert(café)"),
+            "{extension}"
+        );
+        assert!(
+            batch
+                .edges()
+                .iter()
+                .any(|edge| edge.kind == EdgeKind::AST_PARENT
+                    && edge.from == parameter.id
+                    && edge.to == arrow.id),
+            "{extension}"
+        );
+    }
+}
+
+#[test]
+fn javascript_class_heritage_preserves_base_expression() {
+    for extension in ["js", "jsx", "cjs", "mjs"] {
+        let (batch, _) = lift_source(
+            "class Child extends mixin(namespace.Base) {}",
+            Some(extension),
+        );
+        let class = batch
+            .nodes()
+            .iter()
+            .find(|n| n.kind == NodeKind::Class)
+            .expect("class");
+        assert_eq!(
+            lang_ext_str(class, "extends"),
+            Some("extends mixin(namespace.Base)"),
+            "{extension}"
+        );
+        assert_eq!(lang_ext_str(class, "implements"), Some(""), "{extension}");
+    }
+}
+
+#[test]
+fn typescript_heritage_preserves_distinct_clauses() {
+    let source = "class Both extends Base<Item> implements A, B {}\n\
+                  class Implements implements A {}\n\
+                  interface Child extends A, B<Item> {}\n\
+                  class Plain {}";
+    let (batch, _) = lift_source(source, Some("ts"));
+    for (name, extends, implements) in [
+        ("Both", "extends Base<Item>", "implements A, B"),
+        ("Implements", "", "implements A"),
+        ("Child", "extends A, B<Item>", ""),
+        ("Plain", "", ""),
+    ] {
+        let class = batch
+            .nodes()
+            .iter()
+            .find(|n| n.kind == NodeKind::Class && string_prop(n, "name") == Some(name))
+            .expect(name);
+        assert_eq!(lang_ext_str(class, "extends"), Some(extends), "{name}");
+        assert_eq!(
+            lang_ext_str(class, "implements"),
+            Some(implements),
+            "{name}"
+        );
+    }
 }
 
 #[test]

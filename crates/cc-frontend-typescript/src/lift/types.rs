@@ -5,6 +5,16 @@
 
 use tree_sitter::Node as TsNode;
 
+/// Synthetic name surfaced for arrow functions when no binder can be
+/// recovered (callback args, IIFE bodies, arrows nested in expressions).
+/// Several rule-layer fixes skip this exact
+/// string; do not change it without sweeping those callers.
+pub(crate) const ARROW_PLACEHOLDER: &str = "<arrow>";
+
+/// Synthetic name for non-arrow function-shaped nodes that lack a `name`
+/// field (e.g. anonymous `function() {}` expressions).
+const ANONYMOUS_PLACEHOLDER: &str = "<anonymous>";
+
 /// Extract the text slice for `node` from `source_bytes`, falling back to
 /// an empty string if the byte range is outside `source_bytes` (which
 /// shouldn't happen for trees produced from the same source).
@@ -31,15 +41,20 @@ pub(crate) fn literal_kind_for(node: TsNode<'_>) -> &'static str {
 }
 
 /// Extract the function name from a `function_declaration`,
-/// `method_definition`, or `arrow_function`. Arrow functions are anonymous
-/// — they receive the synthetic name `<arrow>` so downstream tooling has
-/// something stable to display.
+/// `method_definition`, or `arrow_function`.
+///
+/// Arrow functions usually have no `name` field, so we walk one parent up
+/// to recover the binder identifier from the four canonical assignment
+/// shapes (see [`inferred_arrow_name`]). Truly anonymous arrows fall back
+/// to [`ARROW_PLACEHOLDER`]; non-arrow nameless callables return
+/// `String::new()` to preserve the "no name" sentinel callers already
+/// branch on.
 pub(crate) fn function_name(node: TsNode<'_>, source_bytes: &[u8]) -> String {
-    if let Some(n) = node.child_by_field_name("name") {
-        return node_text(n, source_bytes).to_owned();
+    if let Some(name) = resolved_name(node, source_bytes) {
+        return name;
     }
     if node.kind() == "arrow_function" {
-        return "<arrow>".to_owned();
+        return ARROW_PLACEHOLDER.to_owned();
     }
     String::new()
 }
@@ -50,30 +65,146 @@ pub(crate) fn function_name(node: TsNode<'_>, source_bytes: &[u8]) -> String {
 /// real parameter nodes which carry typed defaults.
 pub(crate) fn function_signature(node: TsNode<'_>, source_bytes: &[u8]) -> String {
     let name_text = function_display_name(node, source_bytes);
-    let params = node
-        .child_by_field_name("parameters")
-        .map_or(String::new(), |p| node_text(p, source_bytes).to_owned());
-    if params.is_empty() {
-        format!("{name_text}()")
-    } else {
-        format!("{name_text}{params}")
+    if let Some(params) = node.child_by_field_name("parameters") {
+        return format!("{name_text}{}", node_text(params, source_bytes));
     }
+    let param = node
+        .child_by_field_name("parameter")
+        .map_or("", |p| node_text(p, source_bytes));
+    format!("{name_text}({param})")
 }
 
 /// Return a human-readable name for a function-shaped node, defaulting to
-/// `<arrow>` for `arrow_function` and `<anonymous>` for everything else
-/// without a `name` field.
+/// [`ARROW_PLACEHOLDER`] for `arrow_function` and [`ANONYMOUS_PLACEHOLDER`]
+/// for any other nameless function-shaped node.
 fn function_display_name(node: TsNode<'_>, source_bytes: &[u8]) -> String {
-    node.child_by_field_name("name").map_or_else(
-        || {
-            if node.kind() == "arrow_function" {
-                "<arrow>".to_owned()
+    if let Some(name) = resolved_name(node, source_bytes) {
+        return name;
+    }
+    if node.kind() == "arrow_function" {
+        ARROW_PLACEHOLDER.to_owned()
+    } else {
+        ANONYMOUS_PLACEHOLDER.to_owned()
+    }
+}
+
+/// Single source of truth for "what name does this callable expose?".
+///
+/// Order of resolution:
+///   1. Explicit `name` field on the node (function/method declarations).
+///   2. For arrow functions, infer the binder from the immediate parent
+///      via [`inferred_arrow_name`].
+///   3. `None` — caller decides on the placeholder.
+fn resolved_name(node: TsNode<'_>, source_bytes: &[u8]) -> Option<String> {
+    if let Some(n) = node.child_by_field_name("name") {
+        return Some(node_text(n, source_bytes).to_owned());
+    }
+    if node.kind() == "arrow_function" {
+        return inferred_arrow_name(node, source_bytes);
+    }
+    None
+}
+
+/// Recover a binder identifier for an anonymous `arrow_function` by
+/// inspecting its immediate parent. Returns `None` when the arrow is
+/// genuinely anonymous (callback args, IIFEs, arrows inside `return`
+/// expressions, etc.) so callers can fall back to [`ARROW_PLACEHOLDER`].
+///
+/// Recognised parent shapes (tree-sitter-typescript field names):
+///
+/// | Parent kind                 | Source shape                        | Field used |
+/// |-----------------------------|-------------------------------------|------------|
+/// | `variable_declarator`       | `const foo = () => ...`             | `name`     |
+/// | `pair`                      | `{ foo: () => ... }`                | `key`      |
+/// | `field_definition`           | `class C { foo = () => ... }`       | `property` |
+/// | `public_field_definition` /  | `class C { foo = () => ... }`       | `name`     |
+/// | `property_signature`        |                                     |            |
+/// | `assignment_expression`     | `obj.foo = () => ...`               | `left`     |
+fn inferred_arrow_name(arrow: TsNode<'_>, source_bytes: &[u8]) -> Option<String> {
+    let parent = arrow.parent()?;
+    let (field, extract) = binder_field(parent.kind())?;
+    extract(parent.child_by_field_name(field)?, source_bytes)
+}
+
+/// Reads the binder name out of one parent field.
+type BinderExtractor = fn(TsNode<'_>, &[u8]) -> Option<String>;
+
+/// The parent field holding an arrow's binder, and how to read it.
+fn binder_field(parent_kind: &str) -> Option<(&'static str, BinderExtractor)> {
+    match parent_kind {
+        "variable_declarator" | "public_field_definition" | "property_signature" => {
+            Some(("name", simple_identifier_text))
+        }
+        "pair" => Some(("key", object_key_text)),
+        "field_definition" => Some(("property", simple_identifier_text)),
+        "assignment_expression" => Some(("left", assignment_target_name)),
+        _ => None,
+    }
+}
+
+/// Return the text of `node` only when it is a bare identifier-shaped node.
+/// Skips destructuring patterns and other non-identifier name positions.
+fn simple_identifier_text(node: TsNode<'_>, source_bytes: &[u8]) -> Option<String> {
+    if matches!(node.kind(), "identifier" | "property_identifier") {
+        Some(node_text(node, source_bytes).to_owned())
+    } else {
+        None
+    }
+}
+
+/// Return the text of an object-literal key as a plain identifier string.
+/// Strips surrounding quotes from string keys; rejects computed (`[expr]`)
+/// keys since their target is not a stable name.
+fn object_key_text(key: TsNode<'_>, source_bytes: &[u8]) -> Option<String> {
+    match key.kind() {
+        "property_identifier" | "identifier" => Some(node_text(key, source_bytes).to_owned()),
+        "string" => Some(strip_string_quotes(node_text(key, source_bytes)).to_owned()),
+        _ => None,
+    }
+}
+
+/// Recover the printable target name from the LHS of an assignment.
+///
+/// Bare identifiers (`foo = () => ...`) yield the identifier; member
+/// access (`obj.foo = () => ...`) returns the trailing property name;
+/// string-keyed subscripts (`obj['foo'] = () => ...`) return the unquoted
+/// key. Other shapes (computed subscripts, destructuring, `this`) yield
+/// `None` so the caller falls back to [`ARROW_PLACEHOLDER`].
+fn assignment_target_name(left: TsNode<'_>, source_bytes: &[u8]) -> Option<String> {
+    match left.kind() {
+        "identifier" => Some(node_text(left, source_bytes).to_owned()),
+        "member_expression" => {
+            let prop = left.child_by_field_name("property")?;
+            simple_identifier_text(prop, source_bytes)
+        }
+        "subscript_expression" => {
+            let idx = left.child_by_field_name("index")?;
+            if idx.kind() == "string" {
+                Some(strip_string_quotes(node_text(idx, source_bytes)).to_owned())
             } else {
-                "<anonymous>".to_owned()
+                None
             }
-        },
-        |n| node_text(n, source_bytes).to_owned(),
-    )
+        }
+        _ => None,
+    }
+}
+
+/// Strip a single matching pair of `'`, `"`, or `` ` `` quote bytes from
+/// the ends of `raw`. Returns `raw` unchanged when the input is not a
+/// well-formed quoted token.
+fn strip_string_quotes(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
+        return raw;
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    let is_quote = matches!(first, b'\'' | b'"' | b'`');
+    if is_quote && first == last {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    }
 }
 
 /// Truthy iff the function-shaped node carries the `async` modifier.
@@ -201,5 +332,23 @@ mod tests {
         assert!(is_jsx_kind("jsx_element"));
         assert!(is_jsx_kind("jsx_self_closing_element"));
         assert!(!is_jsx_kind("call_expression"));
+    }
+
+    #[test]
+    fn strip_string_quotes_handles_canonical_forms() {
+        assert_eq!(strip_string_quotes("'foo'"), "foo");
+        assert_eq!(strip_string_quotes("\"bar\""), "bar");
+        assert_eq!(strip_string_quotes("`baz`"), "baz");
+    }
+
+    #[test]
+    fn strip_string_quotes_passthrough_on_unmatched() {
+        // Mismatched + unquoted inputs are returned unchanged so callers
+        // get a stable identifier even when tree-sitter hands us an
+        // unexpected shape.
+        assert_eq!(strip_string_quotes("'foo\""), "'foo\"");
+        assert_eq!(strip_string_quotes("foo"), "foo");
+        assert_eq!(strip_string_quotes(""), "");
+        assert_eq!(strip_string_quotes("'"), "'");
     }
 }

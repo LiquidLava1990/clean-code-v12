@@ -413,6 +413,73 @@ fn drift_from_project_flags_camel_in_snake_repo() {
 }
 
 #[test]
+fn drift_from_project_keeps_stdlib_visitor_methods_only_on_stdlib_visitors() {
+    let path = "app/visitors.py";
+    let mut source = String::from(
+        "from ast import NodeTransformer as Transformer\n\
+         class Visitor(Transformer):\n    def visit_Constant(self, node): pass\n\
+         class Other:\n    def visit_FormattedValue(self, node): pass\n",
+    );
+    for i in 0..12 {
+        source.push_str(&format!("    def plain_method_{i}(self): pass\n"));
+    }
+    let mut fx = Fixture::new().with_source(path, source.as_bytes());
+    let file = push_file(&mut fx.batch, path, "python");
+    for (offset, _) in source.match_indices("def ") {
+        let name = source[offset + 4..].split('(').next().unwrap();
+        let offset = u32::try_from(offset).unwrap();
+        let method = fx.batch.push_node(
+            NodeBuilder::new(NodeKind::Method)
+                .with_prop("name", Value::String(name.to_owned()))
+                .with_prop("range", Value::Range(range(1, 1, offset, offset + 4))),
+        );
+        fx.batch
+            .push_edge(EdgeKind::AST_PARENT, method, file)
+            .unwrap();
+    }
+    let findings = DriftFromProjectRule.run(&fx.ctx());
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0]
+        .message
+        .headline
+        .contains("visit_FormattedValue"));
+}
+
+#[test]
+fn drift_from_project_verdict_is_independent_of_other_files() {
+    let mut fx = Fixture::new();
+    let target = push_file(&mut fx.batch, SAMPLE_PATH, "python");
+    let span = range(1, 1, 0, 1);
+    push_named_function(&mut fx.batch, target, "camelOutlierFn", span);
+    assert!(DriftFromProjectRule.run(&fx.ctx()).is_empty());
+
+    let sibling = push_file(&mut fx.batch, "src/sibling.py", "python");
+    for i in 0..12 {
+        push_named_function(&mut fx.batch, sibling, &format!("snake_function_{i}"), span);
+    }
+    push_named_function(&mut fx.batch, sibling, "realOutlierFn", span);
+    let findings = DriftFromProjectRule.run(&fx.ctx());
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].message.headline.contains("realOutlierFn"));
+}
+
+#[test]
+fn drift_from_project_excludes_cross_file_callees_from_the_naming_baseline() {
+    let mut fx = Fixture::new();
+    let file = push_file(&mut fx.batch, "app/hooks.py", "python");
+    let span = range(1, 1, 0, 1);
+    push_named_function(&mut fx.batch, file, "camelHook", span);
+    for i in 0..12 {
+        fx.batch.push_node(
+            NodeBuilder::new(NodeKind::Function)
+                .with_prop("name", Value::String(format!("external_hook_{i}")))
+                .with_prop("cross_file_shadow_kind", Value::String("function".into())),
+        );
+    }
+    assert!(DriftFromProjectRule.run(&fx.ctx()).is_empty());
+}
+
+#[test]
 fn drift_from_project_silent_on_consistent_repo() {
     let mut fx = Fixture::new();
     let file = push_file(&mut fx.batch, SAMPLE_PATH, "python");

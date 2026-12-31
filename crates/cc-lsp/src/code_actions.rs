@@ -34,6 +34,8 @@ use tower_lsp::lsp_types::{
     Diagnostic, NumberOrString, Position, Range, TextEdit, Url, WorkspaceEdit,
 };
 
+use crate::diagnostics::DocumentPositions;
+
 /// Title prefix used for the "suppress this finding" quick-fix.
 ///
 /// Stable so end-users can keybind to the `cc:` prefix in their editor.
@@ -70,6 +72,7 @@ pub fn build_code_actions(
     findings: &[Finding],
 ) -> Vec<CodeActionOrCommand> {
     let mut out: Vec<CodeActionOrCommand> = Vec::new();
+    let positions = DocumentPositions::new(text);
     for diagnostic in &context.diagnostics {
         if !ranges_overlap(range, diagnostic.range) {
             continue;
@@ -79,7 +82,7 @@ pub fn build_code_actions(
         };
         let suppress = build_suppress_action(uri, text, diagnostic, rule_id);
         out.push(CodeActionOrCommand::CodeAction(suppress));
-        if let Some(rewrite) = matching_rewrite_action(diagnostic, rule_id, findings) {
+        if let Some(rewrite) = matching_rewrite_action(diagnostic, rule_id, findings, &positions) {
             out.push(CodeActionOrCommand::CodeAction(rewrite));
         }
     }
@@ -99,10 +102,10 @@ pub fn build_suppress_action(
     diagnostic: &Diagnostic,
     rule_id: &str,
 ) -> CodeAction {
-    let comment_prefix = line_comment_for_uri(uri);
+    let (comment_prefix, comment_suffix) = comment_for_uri(uri);
     let line_index = usize::try_from(diagnostic.range.start.line).unwrap_or(usize::MAX);
     let indent = leading_indent_for_line(text, line_index);
-    let new_text = format!("{indent}{comment_prefix} cc-allow:{rule_id}\n");
+    let new_text = format!("{indent}{comment_prefix} cc-allow:{rule_id}{comment_suffix}\n");
     let insert_at = Position {
         line: diagnostic.range.start.line,
         character: 0,
@@ -142,8 +145,9 @@ fn matching_rewrite_action(
     diagnostic: &Diagnostic,
     rule_id: &str,
     findings: &[Finding],
+    positions: &DocumentPositions<'_>,
 ) -> Option<CodeAction> {
-    let finding = find_matching_finding(diagnostic, rule_id, findings)?;
+    let finding = find_matching_finding(diagnostic, rule_id, findings, positions)?;
     let rewrite = first_suggested_rewrite(&finding.message.remediation)?;
     let snippet = single_line_snippet(rewrite, REWRITE_TITLE_SNIPPET_BUDGET);
     Some(CodeAction {
@@ -178,15 +182,11 @@ fn find_matching_finding<'a>(
     diagnostic: &Diagnostic,
     rule_id: &str,
     findings: &'a [Finding],
+    positions: &DocumentPositions<'_>,
 ) -> Option<&'a Finding> {
-    findings.iter().find(|f| {
-        if f.rule_id.as_ref() != rule_id {
-            return false;
-        }
-        let pos = &f.location.start;
-        let line_zero = pos.line.saturating_sub(1);
-        let col_zero = pos.column.saturating_sub(1);
-        line_zero == diagnostic.range.start.line && col_zero == diagnostic.range.start.character
+    findings.iter().find(|finding| {
+        finding.rule_id.as_ref() == rule_id
+            && positions.position(finding.location.start) == diagnostic.range.start
     })
 }
 
@@ -218,7 +218,7 @@ fn leading_indent_for_line(text: &str, line_index: usize) -> String {
 ///
 /// All Phase-1 languages (Python, TS, Go, Rust) use `//` or `#`; we map
 /// the few `#`-comment languages explicitly and fall back to `//`.
-fn line_comment_for_uri(uri: &Url) -> &'static str {
+fn comment_for_uri(uri: &Url) -> (&'static str, &'static str) {
     let path = uri.path();
     let ext = path
         .rsplit('.')
@@ -226,8 +226,18 @@ fn line_comment_for_uri(uri: &Url) -> &'static str {
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     match ext.as_str() {
-        "py" | "pyi" => "#",
-        _ => DEFAULT_LINE_COMMENT,
+        "py" | "pyi" | "sh" | "bash" | "ps1" | "psm1" | "psd1" | "cmake" | "txt" | "mk"
+        | "yaml" | "yml" => ("#", ""),
+        "sql" | "pgsql" | "psql" => ("--", ""),
+        "html" | "htm" => ("<!--", " -->"),
+        "css" => ("/*", " */"),
+        _ if path.ends_with("/Makefile")
+            || path.ends_with("/makefile")
+            || path.ends_with("/GNUmakefile") =>
+        {
+            ("#", "")
+        }
+        _ => (DEFAULT_LINE_COMMENT, ""),
     }
 }
 

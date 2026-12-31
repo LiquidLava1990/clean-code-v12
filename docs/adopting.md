@@ -1,6 +1,6 @@
 # Adopting Clean Code V12
 
-> Install, scan, baseline, gate — on any Python / TypeScript / Go / Rust repo.
+> Install, scan, baseline, gate: on any Python / TypeScript / Go / Rust / C / C++ repo.
 
 ## 1. Install
 

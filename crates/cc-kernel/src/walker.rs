@@ -48,8 +48,11 @@ pub fn walk_repo(root: &Utf8Path, config: &Config) -> KernelResult<WalkOutcome> 
         .git_global(true)
         .git_exclude(true)
         .require_git(false)
-        .hidden(true)
+        .hidden(false)
         .parents(true);
+    builder.filter_entry(|entry| {
+        entry.depth() == 0 || entry.file_name() == ".github" || !is_hidden(entry)
+    });
     // Surface a top-level `.gitignore` even when the tree is not a git
     // repo. `require_git(false)` widens this further but doesn't always
     // pick the file up on Windows; explicit registration is belt-and-braces.
@@ -74,6 +77,24 @@ pub fn walk_repo(root: &Utf8Path, config: &Config) -> KernelResult<WalkOutcome> 
     }
 
     Ok(outcome)
+}
+
+/// Hidden entries (dot-prefixed, or flagged hidden on Windows) are skipped,
+/// except `.github` so CI workflow files are analysed.
+fn is_hidden(entry: &ignore::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
+        if entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+        {
+            return true;
+        }
+    }
+    entry.file_name().as_encoded_bytes().starts_with(b".")
 }
 
 /// Compile the global ignore globs into a single `GlobSet`.

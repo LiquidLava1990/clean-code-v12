@@ -1,5 +1,8 @@
 //! Repeated fault and ticket filing on a Python refusal path.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use cc_finding::{Category, Confidence, Finding, Remediation, Severity};
 use cc_frontend_python::syntax::{children, preorder, text, Imports};
 use cc_rules::{Rule, RuleContext};
@@ -7,10 +10,11 @@ use tree_sitter::Node;
 
 use crate::helpers::{build_finding, is_test_file_path, BugFindingBlueprint};
 use crate::python_calls::{self, ancestors, field, is_scope, name, unparenthesized};
-use crate::python_signatures::Syntax;
+use crate::python_signatures::{Definition, Syntax};
 
 const ID: &str = "cc.bug.one_ticket_per_refusal";
 const CONFIDENCE: Confidence = Confidence::new(0.85);
+const MAX_HELPER_DEPTH: usize = 6;
 
 /// Flags fault or ticket filing on a refusal path without a dedupe guard.
 #[derive(Debug, Default, Clone, Copy)]
@@ -58,20 +62,10 @@ fn check_call(syntax: &Syntax<'_>, call: Node<'_>) -> Option<Finding> {
     let source = syntax.source;
     let callee = field(call, "function")?;
     let is_test = is_test_file_path(syntax.path);
-    if !filing_call(call, source)
-        || !on_refusal_path(call, source)
-        || has_dedupe_guard(call, source, syntax.imports)
-        || (is_test && verifies_single_filing(call, source))
-        || syntax
-            .with_definition(callee, &|decl, _| {
-                let body = field(decl.node, "body")?;
-                Some(persistent_dedupe_before_filing(
-                    body,
-                    decl.source,
-                    decl.imports,
-                ))
-            })
-            .unwrap_or(false)
+    if !on_refusal_path(call, source)
+        || has_dedupe_guard(syntax, call)
+        || !filing_without_dedupe(syntax, call)
+        || (is_test && verifies_single_filing(syntax, call))
     {
         return None;
     }
@@ -99,6 +93,160 @@ fn check_call(syntax: &Syntax<'_>, call: Node<'_>) -> Option<Finding> {
     }))
 }
 
+fn filing_without_dedupe(syntax: &Syntax<'_>, call: Node<'_>) -> bool {
+    inspect_filing(syntax, call, MAX_HELPER_DEPTH, &HelperCache::default()).unwrap_or(false)
+}
+
+// Each refusal caches local helper results by call site and remaining depth.
+type HelperCache = RefCell<HashMap<(usize, usize), Option<bool>>>;
+
+// None means no filing was found. Some(false) means the filing is guarded.
+fn inspect_filing(
+    syntax: &Syntax<'_>,
+    call: Node<'_>,
+    remaining: usize,
+    cache: &HelperCache,
+) -> Option<bool> {
+    let callee = field(call, "function")?;
+    let direct = filing_call(call, syntax.source);
+    let fallback = direct.then_some(true);
+    if !direct && syntax.imports.qualified_name(callee).is_some() {
+        return None;
+    }
+    syntax
+        .with_definition(callee, &|decl, _| {
+            if decl.node.kind() != "function_definition" {
+                return Some(None);
+            }
+            let same_module = decl.path == syntax.path;
+            if !direct && !same_module {
+                return Some(None);
+            }
+            if remaining == 0 {
+                // A known local helper at the limit is not evidence of a filing.
+                // In particular, a recursive call must not become a direct sink.
+                return Some(if same_module { Some(false) } else { fallback });
+            }
+            let body = field(decl.node, "body")?;
+            let key = (call.id(), remaining);
+            if same_module {
+                if let Some(cached) = cache.borrow().get(&key) {
+                    return Some(*cached);
+                }
+            }
+            let scan = HelperScan {
+                same_module,
+                remaining,
+                cache,
+            };
+            let result = scan.inspect_body(syntax, decl, body, direct);
+            if same_module {
+                cache.borrow_mut().insert(key, result);
+            }
+            Some(result)
+        })
+        .unwrap_or(fallback)
+}
+
+struct HelperScan<'a> {
+    same_module: bool,
+    remaining: usize,
+    cache: &'a HelperCache,
+}
+
+impl HelperScan<'_> {
+    fn inspect_body(
+        &self,
+        syntax: &Syntax<'_>,
+        decl: Definition<'_>,
+        body: Node<'_>,
+        direct: bool,
+    ) -> Option<bool> {
+        if is_protocol_stub(decl.node, body, decl.source, decl.imports) {
+            return None;
+        }
+        let persistent_guard = persistent_dedupe_before_filing(body, decl.source, decl.imports);
+        if direct && persistent_guard {
+            return Some(false);
+        }
+        let defined = Syntax {
+            path: decl.path,
+            source: decl.source,
+            imports: decl.imports,
+            context: syntax.context,
+        };
+        let mut result = None;
+        for step in preorder(body).filter(|step| {
+            step.kind() == "call"
+                && ancestors(*step).find(|parent| is_scope(*parent)) == Some(decl.node)
+        }) {
+            let filing = if self.same_module {
+                inspect_filing(&defined, step, self.remaining - 1, self.cache)
+            } else {
+                filing_call(step, decl.source).then_some(true)
+            };
+            if let Some(unguarded) = filing {
+                if unguarded && !persistent_guard && !has_dedupe_guard(&defined, step) {
+                    return Some(true);
+                }
+                result = Some(false);
+            }
+        }
+        result.or(direct.then_some(true))
+    }
+}
+
+fn is_protocol_stub(
+    definition: Node<'_>,
+    body: Node<'_>,
+    source: &str,
+    imports: &Imports<'_>,
+) -> bool {
+    let mut statements = children(body).filter(|step| step.kind() != "comment");
+    let expression = |step| stub_expression(step, source);
+    let stub = match statements.next().and_then(expression) {
+        Some("string" | "concatenated_string") => statements
+            .next()
+            .is_none_or(|step| expression(step) == Some("ellipsis")),
+        Some("ellipsis") => true,
+        _ => false,
+    };
+    stub && statements.next().is_none()
+        && ancestors(definition)
+            .find(|node| is_scope(*node))
+            .filter(|node| node.kind() == "class_definition")
+            .and_then(|class| field(class, "superclasses"))
+            .is_some_and(|bases| {
+                children(bases).any(|base| {
+                    let base = field(base, "value").unwrap_or(base);
+                    matches!(
+                        imports.qualified_name(base).as_deref(),
+                        Some("typing.Protocol" | "typing_extensions.Protocol")
+                    )
+                })
+            })
+}
+
+fn stub_expression(statement: Node<'_>, source: &str) -> Option<&'static str> {
+    if statement.kind() != "expression_statement" {
+        return None;
+    }
+    let expression = unparenthesized(children(statement).find(|node| node.kind() != "comment")?);
+    match expression.kind() {
+        "ellipsis" => Some("ellipsis"),
+        "string" | "concatenated_string" => preorder(expression)
+            .filter(|node| node.kind() == "string_start")
+            .all(|start| {
+                matches!(
+                    text(start, source).trim_end_matches(['\'', '"']),
+                    "" | "r" | "R" | "u" | "U"
+                )
+            })
+            .then_some("string"),
+        _ => None,
+    }
+}
+
 fn filing_call(call: Node<'_>, source: &str) -> bool {
     call.kind() == "call"
         && field(call, "function")
@@ -111,7 +259,8 @@ fn filing_call(call: Node<'_>, source: &str) -> bool {
             })
 }
 
-fn verifies_single_filing(call: Node<'_>, source: &str) -> bool {
+fn verifies_single_filing(syntax: &Syntax<'_>, call: Node<'_>) -> bool {
+    let source = syntax.source;
     let Some(test_try) = direct_try_for_call(call) else {
         return false;
     };
@@ -125,7 +274,7 @@ fn verifies_single_filing(call: Node<'_>, source: &str) -> bool {
         .is_some_and(|node| text(node, source).starts_with("test_"));
     is_test
         && preorder(body)
-            .filter(|node| filing_call(*node, source))
+            .filter(|node| filing_call(*node, source) || filing_without_dedupe(syntax, *node))
             .take(2)
             .count()
             == 1
@@ -355,24 +504,29 @@ fn refusal_condition(node: Node<'_>, source: &str) -> bool {
     }
 }
 
-fn has_dedupe_guard(call: Node<'_>, source: &str, imports: &Imports<'_>) -> bool {
+fn has_dedupe_guard(syntax: &Syntax<'_>, call: Node<'_>) -> bool {
     ancestors(call)
         .take_while(|node| !is_scope(*node))
         .filter(|node| node.kind() == "block")
         .any(|block| {
-            guarded_branch(block, source, imports)
-                || earlier_guard(block, call.start_byte(), source, imports)
+            guarded_branch(syntax, block)
+                || earlier_guard(block, call.start_byte(), syntax.source, syntax.imports)
         })
 }
 
-fn guarded_branch(block: Node<'_>, source: &str, imports: &Imports<'_>) -> bool {
+fn guarded_branch(syntax: &Syntax<'_>, block: Node<'_>) -> bool {
     let Some(parent) = block.parent() else {
         return false;
     };
+    let source = syntax.source;
+    let imports = syntax.imports;
     match parent.kind() {
-        "if_statement" | "elif_clause" | "while_statement" => {
-            field(parent, "condition").is_some_and(|test| dedupe_test(test, source, imports))
-        }
+        "if_statement" | "elif_clause" | "while_statement" => field(parent, "condition")
+            .is_some_and(|test| {
+                dedupe_test(test, source, imports)
+                    || (field(parent, "consequence") == Some(block)
+                        && recording_predicate(syntax, test))
+            }),
         "else_clause" => {
             let Some(statement) = parent.parent().filter(|node| node.kind() == "if_statement")
             else {
@@ -390,24 +544,93 @@ fn guarded_branch(block: Node<'_>, source: &str, imports: &Imports<'_>) -> bool 
     }
 }
 
+fn recording_predicate(syntax: &Syntax<'_>, test: Node<'_>) -> bool {
+    let Some(callee) = field(unparenthesized(test), "function") else {
+        return false;
+    };
+    if syntax.imports.qualified_name(callee).is_some() {
+        return false;
+    }
+    syntax
+        .with_definition(callee, &|decl, _| {
+            let body = field(decl.node, "body")?;
+            Some(decl.path == syntax.path && records_before_true(body, decl.source, decl.imports))
+        })
+        .unwrap_or(false)
+}
+
+fn records_before_true(body: Node<'_>, source: &str, imports: &Imports<'_>) -> bool {
+    let mut steps = children(body).filter(|node| node.kind() != "comment");
+    let Some(guard) = steps.find(|step| !is_dedupe_setup(*step, source)) else {
+        return false;
+    };
+    if guard.kind() == "with_statement" {
+        return steps.next().is_none()
+            && field(guard, "body")
+                .is_some_and(|block| records_before_true(block, source, imports));
+    }
+    let Some((key, container)) =
+        field(guard, "condition").and_then(|test| persistent_membership(test, source, imports))
+    else {
+        return false;
+    };
+    let returns = |step: Node<'_>, value| {
+        step.kind() == "return_statement"
+            && children(step)
+                .find(|node| node.kind() != "comment")
+                .is_some_and(|node| unparenthesized(node).kind() == value)
+    };
+    if guard.kind() != "if_statement"
+        || field(guard, "alternative").is_some()
+        || !field(guard, "consequence").is_some_and(|block| {
+            children(block)
+                .find(|node| node.kind() != "comment")
+                .is_some_and(|step| returns(step, "false"))
+        })
+    {
+        return false;
+    }
+    let mut records = false;
+    while let Some(step) = steps.next() {
+        if returns(step, "true") {
+            return records && steps.next().is_none();
+        }
+        if preorder(step).any(|node| node.kind() == "return_statement") {
+            return false;
+        }
+        records |= records_key(step, key, container, source);
+    }
+    false
+}
+
 fn earlier_guard(block: Node<'_>, before: usize, source: &str, imports: &Imports<'_>) -> bool {
     children(block)
         .take_while(|statement| statement.end_byte() <= before)
-        .filter(|statement| statement.kind() == "if_statement")
-        .any(|statement| {
+        .any(|statement| preceding_guard(statement, source, imports, false))
+}
+
+fn preceding_guard(
+    statement: Node<'_>,
+    source: &str,
+    imports: &Imports<'_>,
+    inside_with: bool,
+) -> bool {
+    match statement.kind() {
+        "with_statement" => field(statement, "body").is_some_and(|body| {
+            children(body).any(|step| preceding_guard(step, source, imports, true))
+        }),
+        "if_statement" => {
             field(statement, "condition").is_some_and(|test| dedupe_test(test, source, imports))
                 && field(statement, "consequence").is_some_and(|body| {
-                    children(body).any(|step| {
-                        matches!(
-                            step.kind(),
-                            "return_statement"
-                                | "continue_statement"
-                                | "break_statement"
-                                | "raise_statement"
-                        )
+                    children(body).any(|step| match step.kind() {
+                        "return_statement" | "continue_statement" | "break_statement" => true,
+                        "raise_statement" => !inside_with,
+                        _ => false,
                     })
                 })
-        })
+        }
+        _ => false,
+    }
 }
 
 fn dedupe_test(node: Node<'_>, source: &str, imports: &Imports<'_>) -> bool {

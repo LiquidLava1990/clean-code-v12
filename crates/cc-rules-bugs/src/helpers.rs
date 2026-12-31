@@ -4,7 +4,7 @@
 //! rule needs so the pack stays sibling-independent of `cc-rules-tier0`,
 //! `cc-rules-secrets`, and `cc-rules-perf`.
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use cc_cpg::{CpgWriteBatch, NodeId, NodeKind};
 use cc_finding::{
     ActionableMessage, Category, Confidence, CostClaim, Evidence, Finding, FindingBuilder,
@@ -103,7 +103,7 @@ fn is_test_stem(stem_lower: &str) -> bool {
 /// Phase-3 conservative skip — TODO Phase 5: replace with AST-level
 /// detection once frontends expose stable expression nodes.
 #[must_use]
-pub(crate) fn looks_like_rule_pack_source(path: &Utf8PathBuf) -> bool {
+pub(crate) fn looks_like_rule_pack_source(path: &Utf8Path) -> bool {
     let s = path.as_str().replace('\\', "/").to_ascii_lowercase();
     s.contains("/cc-rules-") && s.contains("/src/")
 }

@@ -40,15 +40,14 @@ use std::sync::Arc;
 
 use camino::Utf8PathBuf;
 use cc_finding::Finding;
-use cc_frontend::{FrontendCore, LanguageRegistry};
-use cc_frontend_go::GoFrontend;
-use cc_frontend_python::PythonFrontend;
-use cc_frontend_rust::RustFrontend;
-use cc_frontend_typescript::TypescriptFrontend;
+use cc_frontend::FrontendCore;
+use cc_frontends::{builtin_registry, language_for_source};
 use cc_incremental::{CcDatabase, FileInput};
 use cc_rules::{
     run_rule, InMemorySourceTable, KernelMeta, ProjectFingerprint, Rule, RuleContext, RulePack,
 };
+use cc_rules_database::{select_star_hot::SelectStarHotRule, BuiltinDatabasePack};
+use cc_rules_i18n_a11y::{missing_alt::MissingAltRule, BuiltinI18nA11yPack};
 use cc_rules_tier0::BuiltinTier0Pack;
 use tower_lsp::lsp_types::Url;
 
@@ -73,7 +72,7 @@ impl Analyser {
     /// stays future-compatible with config-driven rule selection.
     pub fn new() -> LspResult<Self> {
         let mut db = CcDatabase::new();
-        db.register_frontends(Arc::new(build_frontend_core()));
+        db.register_frontends(Arc::new(FrontendCore::new(builtin_registry())));
         let pack = BuiltinTier0Pack;
         let rules: Vec<&'static dyn Rule> = pack.rules().to_vec();
         // We still register the rules into the salsa db so the
@@ -104,9 +103,11 @@ impl Analyser {
     ///   maps to no registered frontend.
     pub fn analyse(&mut self, uri: &Url, text: &str) -> LspResult<Vec<Finding>> {
         let path = uri_to_path(uri)?;
-        let language = language_for_path(&path).ok_or_else(|| LspError::UnsupportedLanguage {
-            extension: path.extension().unwrap_or_default().to_owned(),
-            uri: uri.to_string(),
+        let language = language_for_source(&path, text.as_bytes()).ok_or_else(|| {
+            LspError::UnsupportedLanguage {
+                extension: path.extension().unwrap_or_default().to_owned(),
+                uri: uri.to_string(),
+            }
         })?;
         let file = self.upsert_file(path.clone(), text, language);
         let cpg = self.db.cpg_root(file).0;
@@ -117,7 +118,7 @@ impl Analyser {
         // walk to the enclosing file and read `path` (R-FN-LEN, R-FILE-LEN,
         // …) see the right value.
         let patched = patch_file_path(cpg.as_ref(), &path);
-        Ok(self.run_rules_with_text(&path, text, &patched))
+        Ok(self.run_rules_with_text(&path, text, language, &patched))
     }
 
     /// Run every registered rule against `batch`, providing source bytes
@@ -127,6 +128,7 @@ impl Analyser {
         &self,
         path: &camino::Utf8Path,
         text: &str,
+        language: &str,
         batch: &cc_cpg::CpgWriteBatch,
     ) -> Vec<Finding> {
         let source = InMemorySourceTable::new();
@@ -145,6 +147,14 @@ impl Analyser {
             let mut produced = run_rule(*rule, self.pack_id, &ctx);
             findings.append(&mut produced);
         }
+        let syntax_rule: Option<(&dyn Rule, &str)> = match language {
+            "html" => Some((&MissingAltRule, BuiltinI18nA11yPack::PACK_ID)),
+            "sql" => Some((&SelectStarHotRule, BuiltinDatabasePack::PACK_ID)),
+            _ => None,
+        };
+        if let Some((rule, pack)) = syntax_rule {
+            findings.extend(run_rule(rule, pack, &ctx));
+        }
         findings
     }
 
@@ -159,20 +169,6 @@ impl Analyser {
             self.db.add_file(path, text.to_owned(), language.to_owned())
         }
     }
-}
-
-/// Build the [`FrontendCore`] holding every Phase-1 frontend.
-///
-/// The kernel registers the same set in `cc_kernel::language` —
-/// `cc-lsp` carries its own copy because the kernel-side dispatch does
-/// not flow through [`FrontendCore`] / [`LanguageRegistry`] (yet).
-fn build_frontend_core() -> FrontendCore {
-    let mut registry = LanguageRegistry::new();
-    registry.register(Box::new(PythonFrontend::new()));
-    registry.register(Box::new(TypescriptFrontend::new()));
-    registry.register(Box::new(GoFrontend::new()));
-    registry.register(Box::new(RustFrontend::new()));
-    FrontendCore::new(registry)
 }
 
 /// Translate an LSP `file:` URI into a UTF-8 absolute path.
@@ -237,19 +233,6 @@ fn inject_path_into_file(node: &mut serde_json::Value, path: &camino::Utf8Path) 
     props.insert("path".to_owned(), entry);
 }
 
-/// Resolve a path's extension to a language name registered with
-/// [`build_frontend_core`].
-fn language_for_path(path: &camino::Utf8Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "py" | "pyi" => Some("python"),
-        "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" | "tsx" | "jsx" => Some("typescript"),
-        "go" => Some("go"),
-        "rs" => Some("rust"),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,7 +265,29 @@ mod tests {
     }
 
     #[test]
+    fn analyser_runs_file_local_html_and_sql_rules() {
+        let mut analyser = Analyser::new().expect("analyser");
+        for (file, text, id) in [
+            ("page.html", "<img src='logo.png'>", "cc.a11y.missing_alt"),
+            (
+                "query.sqlite.sql",
+                "SELECT u.* FROM users u;",
+                "cc.db.select_star_hot",
+            ),
+        ] {
+            let findings = analyser
+                .analyse(&temp_uri(file), text)
+                .expect("analyse buffer");
+            assert!(
+                findings.iter().any(|finding| finding.rule_id == id),
+                "{file}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
     fn language_for_path_routes_known_extensions() {
+        use cc_frontends::language_for_path;
         let p = Utf8PathBuf::from("a/b/c.py");
         assert_eq!(language_for_path(&p), Some("python"));
         let p = Utf8PathBuf::from("foo.tsx");
@@ -291,8 +296,22 @@ mod tests {
         assert_eq!(language_for_path(&p), Some("go"));
         let p = Utf8PathBuf::from("foo.rs");
         assert_eq!(language_for_path(&p), Some("rust"));
+        let p = Utf8PathBuf::from("widget.hpp");
+        assert_eq!(language_for_path(&p), Some("cpp"));
         let p = Utf8PathBuf::from("foo.unknown");
         assert_eq!(language_for_path(&p), None);
+    }
+
+    #[test]
+    fn analyse_cpp_header_finds_inheritance() {
+        let mut analyser = Analyser::new().expect("constructor");
+        let uri = temp_uri("widget.hpp");
+        let findings = analyser
+            .analyse(&uri, "struct Base {}; struct Widget : Base {};\n")
+            .expect("analyse C++ header");
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "cc.shape.no_inheritance"));
     }
 
     #[test]

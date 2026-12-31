@@ -1,0 +1,17 @@
+[package]
+name = "cc-frontend-cpp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Clean Code V12 C and C++ frontends"
+
+[dependencies]
+tree-sitter.workspace = true
+tree-sitter-c.workspace = true
+tree-sitter-cpp.workspace = true
+cc-cpg = { path = "../cc-cpg" }
+cc-frontend = { path = "../cc-frontend" }
+
+[lints]
+workspace = true

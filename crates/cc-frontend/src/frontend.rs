@@ -6,6 +6,7 @@
 //! `cc-frontend-rust`) only need to depend on this surface to implement a
 //! frontend.
 
+use camino::Utf8Path;
 use cc_cpg::{CpgWriteBatch, NodeId};
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,26 @@ pub trait LanguageFrontend: Send + Sync {
     /// See [`ParseError`] — returns when the grammar is missing, the source
     /// can't be encoded, or tree-sitter signals an unrecoverable parse.
     fn parse(&self, source: &str) -> Result<TreeSitterTree, ParseError>;
+
+    /// Parse a file with the grammar appropriate to its extension.
+    ///
+    /// # Errors
+    /// See [`Self::parse`].
+    fn parse_with_extension(
+        &self,
+        source: &str,
+        _extension: Option<&str>,
+    ) -> Result<TreeSitterTree, ParseError> {
+        self.parse(source)
+    }
+
+    /// Parse a file with the grammar appropriate to its path and dialect.
+    ///
+    /// # Errors
+    /// See [`Self::parse`].
+    fn parse_with_path(&self, source: &str, path: &Utf8Path) -> Result<TreeSitterTree, ParseError> {
+        self.parse_with_extension(source, path.extension())
+    }
 
     /// Lift a parsed tree into the CPG, returning the root [`NodeId`].
     ///

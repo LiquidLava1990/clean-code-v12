@@ -1,0 +1,31 @@
+[package]
+name = "cc-frontend-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Source and configuration syntax frontends for Clean Code V12"
+
+[dependencies]
+camino.workspace = true
+cc-cpg = { path = "../cc-cpg" }
+cc-frontend = { path = "../cc-frontend" }
+tree-sitter.workspace = true
+tree-sitter-c-sharp.workspace = true
+tree-sitter-css.workspace = true
+tree-sitter-hcl.workspace = true
+tree-sitter-html.workspace = true
+tree-sitter-kotlin-ng.workspace = true
+tree-sitter-php.workspace = true
+tree-sitter-powershell.workspace = true
+tree-sitter-swift.workspace = true
+tree-sitter-yaml.workspace = true
+tree-sitter-make.workspace = true
+tree-sitter-cmake.workspace = true
+zippa-db-tree-sitter.workspace = true
+yaml-rust2.workspace = true
+cc-frontend-shell = { path = "../cc-frontend-shell" }
+cc-frontend-python = { path = "../cc-frontend-python" }
+
+[lints]
+workspace = true

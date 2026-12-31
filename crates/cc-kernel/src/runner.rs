@@ -13,6 +13,7 @@
 //! 7. Return a [`KernelRunReport`].
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,6 +22,7 @@ use cc_config::Config;
 use cc_cpg::CpgWriteBatch;
 use cc_finding::{Finding, FindingSink};
 use cc_frontend::{FileId, LanguageFrontend};
+use cc_frontends::SHEBANG_BYTES;
 use cc_rules::{
     run_rule, FileBackedSourceTable, KernelMeta, ProjectFingerprint, RuleContext, RulePack,
     RuleRegistry,
@@ -59,7 +61,7 @@ use cc_score::ScoreEngine;
 use rayon::prelude::*;
 
 use crate::error::{KernelError, KernelResult};
-use crate::language::frontend_for_path;
+use crate::language::{frontend_for_path, frontend_for_source};
 use crate::report::{KernelRunReport, PerRuleTiming};
 use crate::walker::walk_repo;
 
@@ -337,8 +339,8 @@ fn parallel_lift(root: &Utf8Path, paths: &[Utf8PathBuf]) -> Vec<(Utf8PathBuf, Cp
 
 /// Parse + lift a single file. Returns `None` on any non-fatal error.
 fn lift_one(root: &Utf8Path, rel: &Utf8Path, idx: usize) -> Option<(Utf8PathBuf, CpgWriteBatch)> {
-    let frontend: Box<dyn LanguageFrontend> = frontend_for_path(rel)?;
     let absolute = root.join(rel);
+    let frontend = select_frontend(&absolute, rel)?;
     let source = match std::fs::read_to_string(absolute.as_std_path()) {
         Ok(s) => s,
         Err(err) => {
@@ -351,7 +353,7 @@ fn lift_one(root: &Utf8Path, rel: &Utf8Path, idx: usize) -> Option<(Utf8PathBuf,
             return None;
         }
     };
-    let tree = match frontend.parse(&source) {
+    let tree = match frontend.parse_with_path(&source, rel) {
         Ok(t) => t,
         Err(err) => {
             tracing::warn!(
@@ -376,6 +378,22 @@ fn lift_one(root: &Utf8Path, rel: &Utf8Path, idx: usize) -> Option<(Utf8PathBuf,
     }
     let patched = patch_file_path(batch, rel);
     Some((rel.to_path_buf(), patched))
+}
+
+/// Pick the frontend for `rel`: by extension first, then (for an
+/// extensionless file only) by a shell shebang in its first bytes.
+fn select_frontend(absolute: &Utf8Path, rel: &Utf8Path) -> Option<Box<dyn LanguageFrontend>> {
+    if let Some(frontend) = frontend_for_path(rel) {
+        return Some(frontend);
+    }
+    if rel.extension().is_some() {
+        return None;
+    }
+    let mut prefix = Vec::with_capacity(SHEBANG_BYTES);
+    std::fs::File::open(absolute.as_std_path())
+        .and_then(|file| file.take(SHEBANG_BYTES as u64).read_to_end(&mut prefix))
+        .ok()?;
+    frontend_for_source(rel, &prefix)
 }
 
 /// Inject the `path` property onto every `File` node in the batch.

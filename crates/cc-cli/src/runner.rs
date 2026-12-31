@@ -89,13 +89,16 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let config = load_or_default_config(&root)?;
     let kernel = build_kernel(config, args.no_default_pack)?;
 
-    let mut sink = sink_for(args.format, args.output.as_deref())?;
-    let report = kernel
-        .run_with_sink(&root, dispatch_filter_sink(&mut *sink, args).as_mut())
+    let sink = sink_for(args.format, args.output.as_deref())?;
+    let mut filter = FilterSink::for_args(args);
+    let mut report = kernel
+        .run_with_sink(&root, &mut filter)
         .map_err(|source| CliError::Kernel { source })?;
+    report.findings = filter.findings;
 
-    finalise_sink(sink)?;
+    // Baseline first, so baselined findings never reach the output sink.
     let report = apply_baseline(report, args.baseline.as_deref(), &root)?;
+    emit_findings(sink, &report.findings)?;
     print_summary(&report, args.format);
 
     Ok(classify_exit(&report, args.severity))
@@ -150,20 +153,18 @@ pub(crate) fn build_kernel(config: Config, no_default_pack: bool) -> Result<Kern
     Ok(kernel)
 }
 
-/// Wrap the user sink with an optional severity / rule-id filter.
-fn dispatch_filter_sink<'s>(
-    inner: &'s mut dyn FindingSink,
-    args: &CheckArgs,
-) -> Box<dyn FindingSink + 's> {
-    Box::new(FilterSink {
-        inner,
-        min_severity: args.severity.min_severity(),
-        rule_allow: if args.rules.is_empty() {
-            None
-        } else {
-            Some(args.rules.clone())
-        },
-    })
+/// Emit the final findings to the user sink, then finalise it.
+fn emit_findings(mut sink: Box<dyn FindingSink>, findings: &[Finding]) -> Result<()> {
+    for finding in findings {
+        sink.emit(finding.clone())
+            .map_err(|source| CliError::Kernel {
+                source: cc_kernel::KernelError::Sink {
+                    context: "emit_finding",
+                    source,
+                },
+            })?;
+    }
+    finalise_sink(sink)
 }
 
 /// Finalise the underlying sink (drops buffered SARIF output, flushes
@@ -287,18 +288,33 @@ pub fn run_init(args: &InitArgs) -> Result<()> {
     Ok(())
 }
 
-/// Sink wrapper that drops findings below `min_severity` or outside
+/// Collecting sink that drops findings below `min_severity` or outside
 /// `rule_allow`.
 ///
 /// Lives here (not in `cc-finding`) because the filter policy is purely
 /// CLI-shaped — kernel + sinks should stay format-neutral.
-struct FilterSink<'s> {
-    inner: &'s mut dyn FindingSink,
+struct FilterSink {
+    findings: Vec<Finding>,
     min_severity: Severity,
     rule_allow: Option<Vec<String>>,
 }
 
-impl FindingSink for FilterSink<'_> {
+impl FilterSink {
+    /// Build the filter from the `--severity` / `--rules` flags.
+    fn for_args(args: &CheckArgs) -> Self {
+        Self {
+            findings: Vec::new(),
+            min_severity: args.severity.min_severity(),
+            rule_allow: if args.rules.is_empty() {
+                None
+            } else {
+                Some(args.rules.clone())
+            },
+        }
+    }
+}
+
+impl FindingSink for FilterSink {
     fn emit(&mut self, finding: Finding) -> cc_finding::Result<()> {
         if finding.severity.rank() < self.min_severity.rank() {
             return Ok(());
@@ -308,12 +324,12 @@ impl FindingSink for FilterSink<'_> {
                 return Ok(());
             }
         }
-        self.inner.emit(finding)
+        self.findings.push(finding);
+        Ok(())
     }
 
     fn finish(self: Box<Self>) -> cc_finding::Result<cc_finding::Summary> {
-        // The CLI calls finish() on the wrapped sink directly; this
-        // wrapper short-circuits because `&mut dyn` cannot be moved.
+        // The CLI emits the collected findings to the user sink itself.
         Ok(cc_finding::Summary::new())
     }
 }

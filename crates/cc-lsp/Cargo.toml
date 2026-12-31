@@ -24,17 +24,17 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 camino.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync"] }
+tower = { version = "0.4.13", default-features = false }
 tower-lsp = { workspace = true }
 cc-cpg = { path = "../cc-cpg" }
 cc-config = { path = "../cc-config" }
 cc-finding = { path = "../cc-finding" }
 cc-rules = { path = "../cc-rules" }
+cc-rules-database = { path = "../cc-rules-database" }
+cc-rules-i18n-a11y = { path = "../cc-rules-i18n-a11y" }
 cc-rules-tier0 = { path = "../cc-rules-tier0" }
 cc-frontend = { path = "../cc-frontend" }
-cc-frontend-python = { path = "../cc-frontend-python" }
-cc-frontend-typescript = { path = "../cc-frontend-typescript" }
-cc-frontend-go = { path = "../cc-frontend-go" }
-cc-frontend-rust = { path = "../cc-frontend-rust" }
+cc-frontends = { path = "../cc-frontends" }
 cc-incremental = { path = "../cc-incremental" }
 
 [dev-dependencies]

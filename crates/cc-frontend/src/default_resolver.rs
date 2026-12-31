@@ -15,7 +15,7 @@
 use cc_cpg::{CpgWriteBatch, EdgeKind, NodeId, NodeKind};
 
 use crate::errors::ResolveError;
-use crate::query::{ast_children, ast_parent, node_kind, nodes_of_kind, string_prop};
+use crate::query::{node_kind, nodes_of_kind, string_prop, AstIndex};
 
 /// Default lexical-scope resolver.
 ///
@@ -31,6 +31,9 @@ use crate::query::{ast_children, ast_parent, node_kind, nodes_of_kind, string_pr
 /// endpoints come from the same batch we just walked. The `Result` is kept
 /// in the signature for forward-compatibility once the resolver grows
 /// project-wide cross-file lookups.
+///
+/// # Panics
+/// Panics if the batch rejects an edge between nodes indexed from that batch.
 pub fn resolve(store: &mut CpgWriteBatch) -> Result<(), ResolveError> {
     for (ident, decl) in collect_pending_resolutions(store) {
         store
@@ -45,28 +48,34 @@ pub fn resolve(store: &mut CpgWriteBatch) -> Result<(), ResolveError> {
 /// Pulled out of [`resolve`] so the mutable edge-push step is decoupled
 /// from the read-only scope walk; the latter is what we unit-test.
 fn collect_pending_resolutions(store: &CpgWriteBatch) -> Vec<(NodeId, NodeId)> {
-    let identifier_ids: Vec<NodeId> = nodes_of_kind(store, NodeKind::Identifier)
-        .map(|n| n.id)
-        .collect();
-    identifier_ids
-        .into_iter()
-        .filter_map(|ident| pair_identifier_with_decl(store, ident))
+    let ast = AstIndex::new(store);
+    nodes_of_kind(store, NodeKind::Identifier)
+        .filter_map(|ident| pair_identifier_with_decl(store, &ast, ident.id))
         .collect()
 }
 
 /// Pair a single `Identifier` with its lexical declaration, if one exists.
-fn pair_identifier_with_decl(store: &CpgWriteBatch, ident: NodeId) -> Option<(NodeId, NodeId)> {
+fn pair_identifier_with_decl(
+    store: &CpgWriteBatch,
+    ast: &AstIndex,
+    ident: NodeId,
+) -> Option<(NodeId, NodeId)> {
     let name = string_prop(store, ident, "name")?;
-    let decl = lookup_in_scope_chain(store, ident, name)?;
+    let decl = lookup_in_scope_chain(store, ast, ident, name)?;
     Some((ident, decl))
 }
 
 /// Walk the `AST_PARENT` chain from `start`, returning the first declaration
 /// in any enclosing scope whose `name` property matches `target`.
-fn lookup_in_scope_chain(store: &CpgWriteBatch, start: NodeId, target: &str) -> Option<NodeId> {
+fn lookup_in_scope_chain(
+    store: &CpgWriteBatch,
+    ast: &AstIndex,
+    start: NodeId,
+    target: &str,
+) -> Option<NodeId> {
     let mut cursor = start;
-    while let Some(parent) = ast_parent(store, cursor) {
-        if let Some(decl) = scan_scope_for(store, parent, target) {
+    while let Some(parent) = ast.parent(cursor) {
+        if let Some(decl) = scan_scope_for(store, ast.children(parent), target) {
             return Some(decl);
         }
         cursor = parent;
@@ -79,8 +88,8 @@ fn lookup_in_scope_chain(store: &CpgWriteBatch, start: NodeId, target: &str) -> 
 /// Scope-bearing kinds: `Module`, `Class`, `Function`, `Method`, `Block`.
 /// Other parents are transparent — we still inspect their declarations so
 /// flat structures (e.g. parameter lists) resolve correctly.
-fn scan_scope_for(store: &CpgWriteBatch, parent: NodeId, target: &str) -> Option<NodeId> {
-    for child in ast_children(store, parent) {
+fn scan_scope_for(store: &CpgWriteBatch, children: &[NodeId], target: &str) -> Option<NodeId> {
+    for &child in children {
         if !is_declaration_kind_at(store, child) {
             continue;
         }
@@ -93,10 +102,7 @@ fn scan_scope_for(store: &CpgWriteBatch, parent: NodeId, target: &str) -> Option
 
 /// `true` iff the node at `id` is a binding-introducing kind.
 fn is_declaration_kind_at(store: &CpgWriteBatch, id: NodeId) -> bool {
-    match node_kind(store, id) {
-        Some(kind) => is_declaration_kind(kind),
-        None => false,
-    }
+    node_kind(store, id).is_some_and(is_declaration_kind)
 }
 
 /// `true` for node kinds that introduce a binding into their enclosing scope.

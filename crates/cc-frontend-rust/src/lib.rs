@@ -14,7 +14,8 @@
 //! - control-flow: `if_expression`, `match_expression`, `for_expression`,
 //!   `while_expression`, `loop_expression`, `try_expression`, `block`
 //! - expressions: `call_expression`, `method_call_expression`,
-//!   `macro_invocation` (dynamic), `identifier`, literals, `await_expression`
+//!   `macro_invocation` (dynamic), `closure_expression`, `identifier`,
+//!   literals, `await_expression`
 //! - statements: `let_declaration`, `assignment_expression`,
 //!   `return_expression`
 //! - declarations: `use_declaration`, `extern_crate_declaration`,

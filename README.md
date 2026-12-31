@@ -1,4 +1,4 @@
-# Clean Code V12 — code quality linter and static analysis for Python, JavaScript, TypeScript, Go and Rust
+# Clean Code V12: code quality linter and static analysis for Python, JavaScript, TypeScript, Go, Rust, C and C++
 
 [![ci](https://github.com/LiquidLava1990/clean-code-v12/actions/workflows/ci.yml/badge.svg)](https://github.com/LiquidLava1990/clean-code-v12/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/LiquidLava1990/clean-code-v12?include_prereleases)](https://github.com/LiquidLava1990/clean-code-v12/releases)
@@ -7,7 +7,7 @@
 **Clean Code V12 (`ccv12`) is a fast, open-source code quality linter and static
 analysis tool written in Rust.** It helps developers and teams find bugs,
 security issues, and technical debt in **Python, JavaScript, TypeScript, Go,
-and Rust** codebases — god functions, deep nesting, bare `except`, missing type
+Rust, C, C++ and shell** codebases: god functions, deep nesting, bare `except`, missing type
 hints, hardcoded secrets, SQL injection and other taint flows, race conditions,
 slow code, and Terraform / Kubernetes / Docker misconfigurations — with 394
 checks in one static binary. It prints a single repository health score and
@@ -20,7 +20,7 @@ irm https://github.com/LiquidLava1990/clean-code-v12/releases/latest/download/in
 
 ## Features
 
-- **Multi-language static analysis** — one linter for Python, JavaScript, TypeScript, Go and Rust (tree-sitter parsing plus a code-property graph for dataflow).
+- **Multi-language static analysis**: one linter for Python, JavaScript, TypeScript, Go, Rust, C, C++ and shell scripts (tree-sitter parsing plus a code-property graph for dataflow), plus syntax-aware scanning of C#, PowerShell, PHP, Kotlin, Swift, SQL (PostgreSQL and SQLite), HTML, CSS, YAML (including GitHub Actions workflows), Terraform HCL, Make and CMake files.
 - **Code quality and clean-code rules** — function length, cyclomatic and cognitive complexity, nesting depth, duplication, dead code, naming, type coverage.
 - **Security scanning (SAST)** — secret detection, taint analysis for SQL injection, command injection, SSRF and path traversal, supply-chain checks.
 - **Bug and performance detection** — 54 correctness probes, concurrency and race checks, N+1 queries, performance smells.

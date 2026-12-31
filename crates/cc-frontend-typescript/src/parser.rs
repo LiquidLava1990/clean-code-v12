@@ -1,21 +1,14 @@
-//! Tree-sitter parsing for TypeScript / TSX source.
-//!
-//! Wraps `tree_sitter::Parser` with our public [`ParseError`] type. Two
-//! grammar variants are supported: `LANGUAGE_TYPESCRIPT` for the standard
-//! TypeScript / JavaScript surface and `LANGUAGE_TSX` for `.tsx` / `.jsx`
-//! files where JSX is enabled.
+//! Tree-sitter parsing for TypeScript, TSX, and JavaScript source.
 
 use cc_cpg::Position;
 use cc_frontend::{ParseError, ParseErrorKind, TreeSitterTree};
-use tree_sitter::Parser;
+use tree_sitter::{Language, Parser};
 
 use crate::LANGUAGE_ID;
 
 /// Parse TypeScript or TSX source into a [`TreeSitterTree`].
 ///
-/// Set `tsx = true` to enable the JSX grammar; pass `false` for plain
-/// TypeScript / JavaScript. The choice is per-source because `.tsx` and
-/// `.ts` parse with different grammars.
+/// Set `tsx = true` to enable the JSX grammar; pass `false` for plain TypeScript.
 ///
 /// # Errors
 ///
@@ -25,13 +18,21 @@ use crate::LANGUAGE_ID;
 /// - [`ParseErrorKind::EncodingError`] if the parser refuses the source
 ///   bytes (the only documented cause is `len > i32::MAX`).
 pub(crate) fn parse_typescript(source: &str, tsx: bool) -> Result<TreeSitterTree, ParseError> {
-    let mut parser = Parser::new();
     let language = if tsx {
         tree_sitter_typescript::LANGUAGE_TSX
     } else {
         tree_sitter_typescript::LANGUAGE_TYPESCRIPT
     };
-    parser.set_language(&language.into()).map_err(|e| {
+    parse(source, &language.into())
+}
+
+pub(crate) fn parse_javascript(source: &str) -> Result<TreeSitterTree, ParseError> {
+    parse(source, &tree_sitter_javascript::LANGUAGE.into())
+}
+
+fn parse(source: &str, language: &Language) -> Result<TreeSitterTree, ParseError> {
+    let mut parser = Parser::new();
+    parser.set_language(language).map_err(|e| {
         ParseError::new(
             LANGUAGE_ID,
             &format!("set_language failed: {}", err_kind(&e)),

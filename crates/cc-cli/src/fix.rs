@@ -70,17 +70,28 @@ struct FixCounts {
 /// counted into `io_errors` and the resulting [`ExitCode`] reflects the
 /// outcome.
 pub fn run_fix(args: &FixArgs) -> Result<ExitCode> {
-    let report = collect_findings(args)?;
+    let root = canonicalise_root(&args.path)?;
+    let report = collect_findings(&root, args.no_default_pack)?;
     let plan = plan_edits(&report.findings, args);
-    let mut counts = plan.counts;
 
     if args.dry_run {
         report_dry_run(&plan);
         return Ok(ExitCode::Clean);
     }
 
+    let counts = apply_plan(&root, &plan);
+    report_summary(&counts);
+    Ok(classify_exit(&counts))
+}
+
+/// Apply every planned file edit and return the updated counters.
+///
+/// Finding paths are relative to the scanned `root`, never to the
+/// process working directory.
+fn apply_plan(root: &Utf8Path, plan: &EditPlan) -> FixCounts {
+    let mut counts = plan.counts;
     for (file, edits) in &plan.per_file {
-        match apply_file_edits(file, edits) {
+        match apply_file_edits(&root.join(file), edits) {
             Ok(()) => counts.files_touched = counts.files_touched.saturating_add(1),
             Err(err) => {
                 report_io_error(file, &err);
@@ -88,19 +99,16 @@ pub fn run_fix(args: &FixArgs) -> Result<ExitCode> {
             }
         }
     }
-
-    report_summary(&counts);
-    Ok(classify_exit(&counts))
+    counts
 }
 
-/// Run the kernel against `args.path` with a no-op sink — we only need
+/// Run the kernel against `root` with a no-op sink; we only need
 /// the [`KernelRunReport::findings`] vector.
-fn collect_findings(args: &FixArgs) -> Result<cc_kernel::KernelRunReport> {
-    let root = canonicalise_root(&args.path)?;
-    let config = load_or_default_config(&root)?;
-    let kernel = build_kernel(config, args.no_default_pack)?;
+fn collect_findings(root: &Utf8Path, no_default_pack: bool) -> Result<cc_kernel::KernelRunReport> {
+    let config = load_or_default_config(root)?;
+    let kernel = build_kernel(config, no_default_pack)?;
     kernel
-        .run(&root)
+        .run(root)
         .map_err(|source| CliError::Kernel { source })
 }
 
@@ -439,7 +447,8 @@ mod tests {
     };
 
     use super::{
-        apply_file_edits, plan_edits, splice_edits, EditPlan, FixArgs, FixCounts, PlannedEdit,
+        apply_file_edits, apply_plan, plan_edits, splice_edits, EditPlan, FixArgs, FixCounts,
+        PlannedEdit,
     };
     use crate::args::SeverityFilter;
 
@@ -519,6 +528,24 @@ mod tests {
         assert_eq!(actual, "ALPHA\nbravo\ncharlie\ndelta\necho\n");
         // Temp sibling is cleaned up by the rename.
         assert!(!path.with_extension("txt.cc-tmp").exists());
+    }
+
+    #[test]
+    fn applies_edits_under_the_scanned_root_not_the_working_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = Utf8PathBuf::from_path_buf(dir.path().join("target")).expect("utf8 root");
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(root.join("input.txt"), FIVE_LINER).expect("seed file");
+        let relative = Utf8PathBuf::from("input.txt");
+        let findings = vec![make_finding("rule.a", relative.clone(), 0, 5, "ALPHA")];
+        let plan = plan_edits(&findings, &default_args(&relative));
+
+        let counts = apply_plan(&root, &plan);
+
+        assert_eq!(counts.files_touched, 1);
+        assert_eq!(counts.io_errors, 0);
+        let actual = fs::read_to_string(root.join("input.txt")).expect("read updated");
+        assert!(actual.starts_with("ALPHA\n"), "{actual}");
     }
 
     #[test]
